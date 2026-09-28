@@ -59,18 +59,18 @@ type ClientOptions struct {
 }
 
 type Client struct {
-	ctx                context.Context
-	cancel             context.CancelFunc
-	logger             logger.ContextLogger
-	httpClient         *transportHTTP.Client
-	mode               Mode
-	template           *Template
-	staticAddresses    []netip.Prefix
-	advertiseRoutes    []AddressRange
-	handler            ClientHandler
-	access             sync.Mutex
-	dialCancel         context.CancelFunc
-	current            *clientSession
+	ctx                   context.Context
+	cancel                context.CancelFunc
+	logger                logger.ContextLogger
+	httpClient            *transportHTTP.Client
+	mode                  Mode
+	path                  string
+	staticAddresses       []netip.Prefix
+	advertiseRoutes       []AddressRange
+	handler               ClientHandler
+	access                sync.Mutex
+	dialCancel            context.CancelFunc
+	current               *clientSession
 	suspended             bool
 	restarting            bool
 	attemptInterrupted    bool
@@ -117,6 +117,10 @@ func NewClient(options ClientOptions) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	path, err = template.Expand(Scope{})
+	if err != nil {
+		return nil, E.Cause(err, "expand path")
+	}
 	if (options.Mode == ModeWARPHTTP3 || options.Mode == ModeWARPHTTP2) && len(options.StaticAddresses) == 0 {
 		return nil, E.New("WARP mode requires static addresses")
 	}
@@ -156,7 +160,7 @@ func NewClient(options ClientOptions) (*Client, error) {
 		logger:          options.Logger,
 		httpClient:      options.HTTPClient,
 		mode:            options.Mode,
-		template:        template,
+		path:            path,
 		staticAddresses: slices.Clone(options.StaticAddresses),
 		advertiseRoutes: advertiseRoutes,
 		handler:         options.Handler,
@@ -272,7 +276,7 @@ func (c *Client) connect() (bool, error) {
 		protocol = warpUpgradeToken
 	}
 	dialCtx, cancelDial := context.WithTimeout(attemptCtx, C.TCPTimeout)
-	stream, err := c.httpClient.OpenTunnel(dialCtx, protocol, c.template.Expand())
+	stream, err := c.httpClient.OpenTunnel(dialCtx, protocol, c.path)
 	cancelDial()
 	cancelAttempt()
 	if err == nil && c.beforeRegisterSession != nil {
