@@ -30,6 +30,8 @@ import (
 	"github.com/database64128/tfo-go/v2"
 )
 
+var DoNotSelectInterface = false
+
 var _ ParallelNetworkDialer = (*DefaultDialer)(nil)
 
 type DefaultDialer struct {
@@ -275,7 +277,7 @@ func (d *DefaultDialer) DialContext(ctx context.Context, network string, address
 	} else if address.IsDomain() {
 		return nil, E.New("domain not resolved")
 	}
-	if d.networkStrategy == nil || !d.canUseNetworkStrategy.Load() {
+	if DoNotSelectInterface || d.networkStrategy == nil || !d.canUseNetworkStrategy.Load() {
 		if d.netns == "" && address.Addr.Zone() == "" && isLinkScoped(address.Addr) {
 			if d.bindInterface != "" {
 				address.Addr = address.Addr.WithZone(d.bindInterface)
@@ -408,7 +410,7 @@ func (d *DefaultDialer) DialParallelNetwork(ctx context.Context, network string,
 }
 
 func (d *DefaultDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	if d.networkStrategy == nil || !d.canUseNetworkStrategy.Load() {
+	if DoNotSelectInterface || d.networkStrategy == nil || !d.canUseNetworkStrategy.Load() {
 		packetConn, err := listener.ListenNetworkNamespace[net.PacketConn](ctx, d.netns, func() (net.PacketConn, error) {
 			listenConfig := d.udpListener
 			if d.autoDetectBindFunc != nil {
