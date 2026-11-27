@@ -12,8 +12,7 @@ import (
 
 func CreateProxyHttpClient(box *box.Box, tracker adapter.ConnectionTracker) *http.Client {
 	transport := &http.Transport{
-		TLSHandshakeTimeout:   time.Second * 3,
-		ResponseHeaderTimeout: time.Second * 3,
+		TLSHandshakeTimeout: time.Second * 10,
 	}
 
 	if box != nil {
