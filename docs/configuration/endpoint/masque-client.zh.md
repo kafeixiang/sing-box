@@ -18,10 +18,20 @@
   "path": "",
   "headers": {},
   "version": 0,
+  // "h3_congestion_control": "bbr",
   "disable_version_fallback": false,
   "tls": {},
+  "address": [],
   "advertise_routes": [],
+  "warp": {
+    "enabled": false,
+    "private_key": "",
+    "peer_public_key": ""
+  },
+  // "tcp_congestion_control": "bbr",
   "system": false,
+  "gso": false,
+  "inner_domain_resolver": "", // or {}
   "name": "",
   "mtu": 1280,
   "on_demand": false,
@@ -60,7 +70,11 @@ Basic 认证密码。
 
 ### path
 
-IP 代理资源的 URI 模板路径，可以包含 `target` 和 `ipproto` 变量。
+IP 代理资源的 [RFC 6570](https://www.rfc-editor.org/rfc/rfc6570) URI 模板的路径与查询部分。
+
+模板需满足 [RFC 9484 第 3 节](https://www.rfc-editor.org/rfc/rfc9484#section-3) 的要求：以 `/` 开头，只包含 `0x21`-`0x7E` 范围内的 ASCII 字符，模板等级不高于 3，且不使用 `+`、`#`、`.`、`/`、`;` 运算符。支持简单字符串展开（`{var}`）、表单式查询展开（`{?var}`）和表单式查询续接（`{&var}`），例如 `/masque/ip{?target,ipproto}` 或 `/masque/ip?t={target}&i={ipproto}`。
+
+`target` 和 `ipproto` 变量展开为通配符 `*`，经百分号编码后为 `%2A`。其他变量视为未定义。
 
 默认使用 `/.well-known/masque/ip/{target}/{ipproto}/`。
 
@@ -82,17 +96,122 @@ HTTP 版本。
 
 禁用自动回退到更低的 HTTP 版本。
 
+### h3_congestion_control
+
+HTTP/3 连接的本端发送拥塞控制算法。仅在 HTTP/3 生效。
+
+支持 `new_reno`、`cubic`、`bbr`、`none`。
+
+省略时保留现有行为：客户端使用 NewReno，服务端使用 BBR。BBR 使用 Standard profile，不提供 profile 或带宽参数。配置仅影响本端发送，两端可以使用不同算法。
+
+配置本字段时，`version` 必须为 `3` 或省略；`0` 按默认版本 `3` 处理。不包含 QUIC 支持的构建拒绝此配置。
+
+本字段不改变版本回退策略。客户端是否允许回退仍由 `disable_version_fallback` 控制；回退到 HTTP/1 或 HTTP/2 后，本字段不生效。
+
+`none` 仅免除承载 IP 的 QUIC DATAGRAM 包的外层拥塞窗口和 pacing。控制流、握手和可靠 Capsule 仍受正常拥塞控制；DATAGRAM 不可用时仍允许 Capsule 回退。豁免包保留 ACK、丢包追踪、路径 MTU 和资源限制，并使用 Not-ECT。
+
+使用 `none` 前应确认被代理流量具有适当的拥塞控制或部署环境具备相应的流量管理；仅知道内层是 UDP 或 KCP 并不足以判断。此选项不保证更低延迟。双向豁免需要两端分别配置。
+
 ### tls
 
 TLS 配置，参阅 [TLS](/zh/configuration/shared/tls/#出站)。
 
 HTTP/3 需要 TLS。
 
+### address
+
+可选的静态隧道 IP 前缀列表（例如 `10.0.0.2/24` 或 `172.16.0.2/32`）。
+
+在标准 CONNECT-IP 模式（`warp.enabled` 为 `false`，每个地址族最多一个前缀）下：
+
+- 省略或设为 `[]` 时，客户端发送标准通配 `ADDRESS_REQUEST` 协商，自动接收动态或服务端通过 `users[].address` 保留的主机地址（`/32` 或 `/128`）。
+- 显式配置时，客户端会发送标准 RFC 9484 显式 `ADDRESS_REQUEST` 主机请求（例如本机配置 `10.80.1.8/24` 保留网段前缀和直连路由，线上请求 `10.80.1.8/32`），并在全部配置地址获得服务端精确确认后才启用本地设备。
+- 若服务端该账号配置了匹配的 `users[].address`，或未配置该族保留项且请求的 IP 在服务端同族池内可分配、当前未被占用、且不属于其他用户的保留地址，服务端会采用该 IP。
+- 若任一请求地址被拒绝、已占用、属于他人保留、越界或被服务端分配了其他 IP（例如连接不接受显式请求的官方服务端），客户端将直接报错并断开、不做退让且不触发 HTTP 版本回退，按重连退避重试。
+- 仅配置单栈地址时本地仅启用该地址族（即使服务端为双栈）；同时配置 IPv4 与 IPv6 时须双栈全部获批，不会降级为单栈。
+
+在 Cloudflare WARP 模式（`warp.enabled` 为 `true`）下，`address` 仍保持纯静态行为：隧道建立后立即启用配置地址、跳过 `ADDRESS_REQUEST` 并忽略服务端地址 capsule。
+
 ### advertise_routes
 
 向服务器声明的 IP 前缀列表。
 
 服务器会把发往这些前缀的流量路由到此 endpoint，并在此作为入站流量处理。
+
+### warp
+
+Cloudflare WARP MASQUE 兼容模式（基于 HTTP/3 或 HTTP/2 的 `cf-connect-ip`）。
+
+当 `warp.enabled` 为 `true` 时：
+
+- 必须配置 `address` 和 `warp.private_key`；除非设置了 `tls.insecure: true` 或配置了 `tls.certificate_public_key_sha256` / `tls.certificate_sha256`，否则也必须配置 `warp.peer_public_key`。
+- 仅支持 `version` 为 `3`（默认）或 `2`，并自动禁用跨版本回退。
+- 自动启用 TLS，默认 SNI 为 `consumer-masque.cloudflareclient.com`（Zero Trust 可通过 `tls.server_name` 覆写为 `zt-masque.cloudflareclient.com`）；默认 HTTP authority 为 `cloudflareaccess.com`（HTTP/2 为 `cloudflareaccess.com:443`），HTTP/3 默认路径为 `/`。
+- 不支持 `username`、`password`、系统 TLS 引擎（`apple` / `windows`）、`tls.reality`、HTTP/3 下的 `tls.utls` 以及 HTTP/2 下的 `advertise_routes`。
+
+#### warp.enabled
+
+启用 Cloudflare WARP MASQUE 兼容模式。
+
+#### warp.private_key
+
+已在 Cloudflare 注册 enroll 的 ECDSA P-256 客户端私钥（兼容裸 base64 SEC1/PKCS#8 DER 与 PEM）。
+
+客户端会按需生成自签名 mTLS 证书并在临期前自动轮换。与静态 `tls.client_certificate` / `tls.client_key` 互斥。
+
+#### warp.peer_public_key
+
+用于固定校验 Cloudflare WARP 边缘证书的服务端公钥（兼容 PEM `PUBLIC KEY` 与裸 base64 PKIX SPKI DER）。与自定义 `tls.certificate` 或其他证书固定选项互斥。
+
+#### 生成 WARP MASQUE 配置
+
+可通过 CLI 注册设备并直接输出可粘贴进 `endpoints` 的 `masque-client` JSON 片段：
+
+```bash
+sing-box generate warp-masque --accept-tos
+```
+
+支持切换 HTTP/2（`--version 2`）、IPv6 外层端点（`--ipv6`）、绑定 WARP+ 许可证（`--license <key>`）或 Cloudflare Zero Trust（`--jwt <token>`，与 `--license` 互斥）：
+
+```bash
+sing-box generate warp-masque --version 2 --accept-tos
+sing-box generate warp-masque --license <warp-plus-license> --accept-tos
+sing-box generate warp-masque --jwt <team-jwt> --name MyDevice --accept-tos
+```
+
+默认完全无状态、不落盘凭据。传入 `--account-file <path>`（Unix 上自动以 `0600` 权限保存，Windows 上使用仅限当前用户的受保护 DACL）可保存 `device_id`、管理 `token` 与客户端私钥，便于后续复用同一设备而不消耗新设备配额：
+
+```bash
+# 首次注册并保存凭据
+sing-box generate warp-masque --account-file warp.json --accept-tos
+
+# 复用已有设备切换 HTTP/2、IPv6、绑定/更换 WARP+ 许可证或修改设备名
+sing-box generate warp-masque --account-file warp.json --version 2
+sing-box generate warp-masque --account-file warp.json --ipv6
+sing-box generate warp-masque --account-file warp.json --license <warp-plus-license> --name MyDevice
+
+# 轮换设备密钥（或将已有 WireGuard 账号文件显式切换为 MASQUE）
+sing-box generate warp-masque --account-file warp.json --re-enroll
+
+# 从 Cloudflare 注销该设备并删除本地账号文件
+sing-box generate warp-masque --account-file warp.json --delete
+```
+
+`stdout` 输出的端点配置包含客户端私钥，`--account-file` 额外保存了 Cloudflare 管理 `token`，均须妥善保管。若首次注册在创建设备后、MASQUE enroll 阶段失败，账号文件会保留已注册的初始 WireGuard 检查点，可直接运行 `sing-box generate warp-masque --account-file <path> --re-enroll` 完成切换。
+
+### tcp_congestion_control
+
+选择此端点内部 Go TCP 栈发送方向的拥塞控制算法。
+
+可选值：`reno`、`cubic`、`bbr`。省略时保留默认值 CUBIC；不支持空值或 `none`。
+
+仅影响由此端点内部 Go TCP 栈终结或发起的 TCP 连接，不影响系统内核 TCP、纯 L3 转发的 TCP、UDP 或内层 QUIC。两端可以选择不同的算法；例如，服务端向客户端发送 TCP 下载数据时，需要配置服务端的此字段。
+
+`system` 为 `false` 或 `true` 时均可配置，但只对经过内部 Go TCP 栈的连接生效。启用系统接口不会使此设置影响内核 TCP。
+
+适用于 HTTP/1、HTTP/2 和 HTTP/3，版本回退后仍然有效；不要求构建包含 QUIC 支持。此字段独立于控制外层 HTTP/3 拥塞控制的 `h3_congestion_control`，可与其 `none` 值组合使用。
+
+切换算法不保证提高吞吐量，应结合实际链路测试。
 
 ### system
 
@@ -101,6 +220,30 @@ HTTP/3 需要 TLS。
 需要特权且不能与已有系统接口冲突。
 
 如果禁用，sing-box 将使用内部网络栈。
+
+### gso
+
+!!! quote ""
+
+    仅支持 Linux。
+
+尝试为系统接口启用通用分段卸载。
+
+当 `system` 为 `true` 时，默认启用。设为 `false` 可禁用。
+
+当 `system` 为 `false` 时，此选项不生效。
+
+### inner_domain_resolver
+
+指定将此 endpoint 用作出站时，解析目标域名所使用的 DNS 解析器。适用于 TCP 和 UDP。
+
+当此端点被选中用于 L3 转发时，也使用此解析器解析尚未解析的目标域名。
+
+此选项使用与 [domain_resolver](/zh/configuration/shared/dial/#domain_resolver) 相同的格式。
+
+未设置时，使用现有 DNS 路由规则及默认 DNS。目标为 IP 地址时不进行域名解析。
+
+此选项不影响 MASQUE 服务器地址的解析，后者仍使用拨号字段中的 `domain_resolver`。
 
 ### name
 

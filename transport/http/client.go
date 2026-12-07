@@ -3,6 +3,7 @@ package http
 import (
 	std_bufio "bufio"
 	"context"
+	stdTLS "crypto/tls"
 	"encoding/base64"
 	"errors"
 	"maps"
@@ -36,21 +37,33 @@ type tlsDialer interface {
 	DialTLSContext(ctx context.Context, destination M.Socksaddr) (aTLS.Conn, error)
 }
 
+type TunnelMode uint8
+
+const (
+	TunnelModeDefault TunnelMode = iota
+	TunnelModeCloudflareWARP
+)
+
 type ClientOptions struct {
 	Dialer                 N.Dialer
 	HTTP1Dialer            N.Dialer
 	RawDialer              N.Dialer
 	TLSConfig              aTLS.Config
+	ClientCertificate      func() (*stdTLS.Certificate, error)
 	Server                 M.Socksaddr
 	Authority              string
 	Username               string
 	Password               string
 	Path                   string
+	UDPPath                string
 	Headers                http.Header
 	Version                int
 	DisableVersionFallback bool
+	UDPFastOpen            bool
+	TunnelMode             TunnelMode
 	HTTP2Options           option.HTTP2Options
 	HTTP3Options           option.QUICOptions
+	H3CongestionControl    option.H3CongestionControl
 }
 
 type http3Client interface {
@@ -77,9 +90,12 @@ type Client struct {
 	authorization                   string
 	host                            string
 	path                            string
+	udpTemplate                     *UDPTemplate
 	headers                         http.Header
 	version                         int
 	disableVersionFallback          bool
+	udpFastOpen                     bool
+	tunnelMode                      TunnelMode
 	http2Transport                  *http2.Transport
 	http2Access                     sync.Mutex
 	http2Sessions                   []*http2Session
@@ -91,26 +107,54 @@ type Client struct {
 	http3Backoff                    atomic.Int64
 	http3ExtendedConnectUnsupported atomic.Bool
 	closeIdle                       atomic.Bool
+	handshakeTimeout                time.Duration
+}
+
+func (c *Client) effectiveHandshakeTimeout() time.Duration {
+	if c.handshakeTimeout > 0 {
+		return c.handshakeTimeout
+	}
+	return C.TCPTimeout
+}
+
+func fastOpenRemaining(ctx context.Context, deadline time.Time, fallback time.Duration) time.Duration {
+	if !deadline.IsZero() {
+		return time.Until(deadline)
+	}
+	if fallback > 0 {
+		return fallback
+	}
+	if ctxDeadline, ok := ctx.Deadline(); ok {
+		return time.Until(ctxDeadline)
+	}
+	return C.TCPTimeout
 }
 
 func NewClientWithTLS(ctx context.Context, logger logger.ContextLogger, outboundDialer N.Dialer, serverOptions option.ServerOptions, tlsOptions option.OutboundTLSOptions, domainResolver *option.DomainResolveOptions, options ClientOptions) (*Client, error) {
-	if options.Version == 3 && !tlsOptions.Enabled {
+	if (options.Version == 3 || options.TunnelMode == TunnelModeCloudflareWARP) && !tlsOptions.Enabled {
 		return nil, C.ErrTLSRequired
 	}
 	alpnIsDefault := tlsOptions.Enabled && len(tlsOptions.ALPN) == 0
 	if alpnIsDefault {
-		if options.Version == 1 {
+		if options.TunnelMode == TunnelModeCloudflareWARP {
+			if options.Version == 3 {
+				tlsOptions.ALPN = []string{"h3"}
+			} else {
+				tlsOptions.ALPN = []string{http2.NextProtoTLS}
+			}
+		} else if options.Version == 1 {
 			tlsOptions.ALPN = []string{"http/1.1"}
 		} else {
 			tlsOptions.ALPN = []string{http2.NextProtoTLS, "http/1.1"}
 		}
 	}
 	baseTLSConfig, err := tls.NewClientWithOptions(tls.ClientOptions{
-		Context:        ctx,
-		Logger:         logger,
-		ServerAddress:  serverOptions.Server,
-		Options:        tlsOptions,
-		DomainResolver: domainResolver,
+		Context:           ctx,
+		Logger:            logger,
+		ServerAddress:     serverOptions.Server,
+		Options:           tlsOptions,
+		DomainResolver:    domainResolver,
+		ClientCertificate: options.ClientCertificate,
 	})
 	if err != nil {
 		return nil, err
@@ -118,7 +162,7 @@ func NewClientWithTLS(ctx context.Context, logger logger.ContextLogger, outbound
 	options.Dialer = outboundDialer
 	if baseTLSConfig != nil {
 		options.Dialer = tls.NewDialer(outboundDialer, baseTLSConfig)
-		if options.Version >= 2 && (alpnIsDefault || slices.Contains(tlsOptions.ALPN, "http/1.1")) {
+		if options.TunnelMode != TunnelModeCloudflareWARP && options.Version >= 2 && (alpnIsDefault || slices.Contains(tlsOptions.ALPN, "http/1.1")) {
 			http1TLSConfig := baseTLSConfig.Clone()
 			http1TLSConfig.SetNextProtos([]string{"http/1.1"})
 			options.HTTP1Dialer = tls.NewDialer(outboundDialer, http1TLSConfig)
@@ -146,7 +190,14 @@ func NewClient(options ClientOptions) (*Client, error) {
 		headers:                options.Headers.Clone(),
 		version:                options.Version,
 		disableVersionFallback: options.DisableVersionFallback,
+		udpFastOpen:            options.UDPFastOpen,
+		tunnelMode:             options.TunnelMode,
 	}
+	udpTemplate, err := ParseUDPTemplate(options.UDPPath)
+	if err != nil {
+		return nil, E.Cause(err, "parse UDP path")
+	}
+	client.udpTemplate = udpTemplate
 	if client.headers != nil {
 		client.host = client.headers.Get("Host")
 		client.headers.Del("Host")
@@ -238,7 +289,10 @@ func (c *Client) DialContext(ctx context.Context, network string, destination M.
 		return nil, E.Extend(N.ErrUnknownNetwork, network)
 	}
 	if c.http3Available() {
-		conn, err := c.http3.DialContext(ctx, destination)
+		attemptCtx, cancel := c.http3AttemptContext(ctx)
+		conn, err := c.http3.DialContext(attemptCtx, destination)
+		err = http3AttemptError(ctx, attemptCtx, err)
+		cancel()
 		if err == nil {
 			c.clearHTTP3Broken()
 			return conn, nil
@@ -418,14 +472,54 @@ func (c *Client) ListenPacket(ctx context.Context, destination M.Socksaddr) (net
 	if err != nil {
 		return nil, err
 	}
-	return deadline.NewPacketConn(bufio.NewNetPacketConn(&boundPacketConn{PacketConn: packetConn, destination: destination.Unwrap()})), nil
+	netPacketConn := bufio.NewNetPacketConn(&boundPacketConn{PacketConn: packetConn, destination: destination.Unwrap()})
+	if deadline.NeedAdditionalReadDeadline(packetConn) {
+		return &deadlinePacketConn{
+			NetPacketConn: deadline.NewPacketConn(netPacketConn),
+		}, nil
+	}
+	return netPacketConn, nil
+}
+
+type deadlinePacketConn struct {
+	N.NetPacketConn
+}
+
+func (c *deadlinePacketConn) SetDeadline(t time.Time) error {
+	if err := c.SetWriteDeadline(t); err != nil {
+		return err
+	}
+	return c.SetReadDeadline(t)
+}
+
+func (c *deadlinePacketConn) ReaderReplaceable() bool {
+	if replaceable, ok := c.NetPacketConn.(N.ReaderWithUpstream); ok {
+		return replaceable.ReaderReplaceable()
+	}
+	return false
+}
+
+func (c *deadlinePacketConn) WriterReplaceable() bool {
+	if replaceable, ok := c.NetPacketConn.(N.WriterWithUpstream); ok {
+		return replaceable.WriterReplaceable()
+	}
+	return false
+}
+
+func (c *deadlinePacketConn) Upstream() any {
+	return c.NetPacketConn
 }
 
 func (c *Client) listenPacket(ctx context.Context, destination M.Socksaddr) (N.PacketConn, error) {
+	requestURL, err := c.udpTemplate.Expand(destination)
+	if err != nil {
+		return nil, E.Cause(err, "expand UDP path")
+	}
 	conn, stream, err := c.openTunnel(ctx, tunnelRequest{
 		protocol:    connectUDPProtocol,
-		url:         connectUDPURL(destination),
+		url:         requestURL,
 		destination: destination,
+		fastOpen:    c.udpFastOpen,
 	})
 	if err != nil {
 		return nil, err

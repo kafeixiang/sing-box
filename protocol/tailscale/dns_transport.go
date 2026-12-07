@@ -234,7 +234,7 @@ func (t *DNSTransport) createResolver(resolverScope *adapter.Scope, directDialer
 			if err != nil {
 				return nil, E.Cause(err, "create TLS config for resolver ", resolver.Addr)
 			}
-			httpsTransport := transport.NewHTTPSRaw(t.TransportAdapter, t.logger, myDialer, serverURL, http.Header{}, serverAddr, tlsConfig)
+			httpsTransport := transport.NewHTTPSRaw(t.TransportAdapter, t.logger, myDialer, serverURL, http.MethodPost, http.Header{}, serverAddr, tlsConfig)
 			err = httpsTransport.Start(adapter.StartStateStart, resolverScope)
 			if err != nil {
 				return nil, err
@@ -244,7 +244,7 @@ func (t *DNSTransport) createResolver(resolverScope *adapter.Scope, directDialer
 			if serverAddr.Port == 0 {
 				serverAddr.Port = 80
 			}
-			httpTransport := transport.NewHTTPSRaw(t.TransportAdapter, t.logger, myDialer, serverURL, http.Header{}, serverAddr, nil)
+			httpTransport := transport.NewHTTPSRaw(t.TransportAdapter, t.logger, myDialer, serverURL, http.MethodPost, http.Header{}, serverAddr, nil)
 			err := httpTransport.Start(adapter.StartStateStart, resolverScope)
 			if err != nil {
 				return nil, err
@@ -419,6 +419,20 @@ func (t *DNSTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, cal
 		callback(nil, os.ErrInvalid)
 		return
 	}
+	if t.endpoint != nil && !t.endpoint.isReadyForDestination(M.Socksaddr{}, false) {
+		go func() {
+			if err := t.endpoint.waitReady(ctx, M.Socksaddr{}, false); err != nil {
+				callback(nil, err)
+				return
+			}
+			t.exchangeReadyAsync(ctx, message, callback)
+		}()
+		return
+	}
+	t.exchangeReadyAsync(ctx, message, callback)
+}
+
+func (t *DNSTransport) exchangeReadyAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
 	if t.acceptSearchDomain && mDNS.CountLabel(message.Question[0].Name) == 1 {
 		t.exchangeWithSearchDomains(ctx, message, callback)
 		return

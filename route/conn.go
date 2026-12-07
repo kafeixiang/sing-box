@@ -21,6 +21,7 @@ import (
 	"github.com/sagernet/sing-box/common/tlsspoof"
 	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
+	snell "github.com/sagernet/sing-snell"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
@@ -106,16 +107,57 @@ func (m *ConnectionManager) TrackPacketConn(conn net.PacketConn) net.PacketConn 
 	return tracked
 }
 
+type dialFailureObserver struct {
+	N.Dialer
+	failed atomic.Bool
+}
+
+func (d *dialFailureObserver) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	conn, err := d.Dialer.DialContext(ctx, network, destination)
+	if err != nil && adapter.ShouldNotifyConnectionFailure(ctx, err) {
+		d.failed.Store(true)
+	}
+	return conn, err
+}
+
+func (d *dialFailureObserver) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	conn, err := d.Dialer.ListenPacket(ctx, destination)
+	if err != nil && adapter.ShouldNotifyConnectionFailure(ctx, err) {
+		d.failed.Store(true)
+	}
+	return conn, err
+}
+
+func notifyConnectionFailure(ctx context.Context, chain []adapter.Outbound, err error, observedFailure bool) {
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+	if !observedFailure && !adapter.ShouldNotifyConnectionFailure(ctx, err) {
+		return
+	}
+	for _, outbound := range chain {
+		if listener, ok := outbound.(adapter.ConnectionFailureListener); ok {
+			listener.OnConnectionFailure(ctx)
+		}
+	}
+}
+
 func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	ctx = adapter.WithContext(ctx, &metadata)
 	var (
 		remoteConn net.Conn
 		err        error
+		observer   dialFailureObserver
 	)
 	if parallelDialer, isParallel := this.(dialer.ParallelNetworkDialer); isParallel {
 		remoteConn, err = parallelDialer.DialParallelNetwork(ctx, N.NetworkTCP, metadata.Destination, metadata.DestinationAddresses, metadata.NetworkStrategy, metadata.FallbackDelay)
 	} else if len(metadata.DestinationAddresses) > 0 {
-		remoteConn, err = N.DialSerial(ctx, this, N.NetworkTCP, metadata.Destination, metadata.DestinationAddresses)
+		if parallelDialer, isParallel := this.(N.ParallelDialer); isParallel {
+			remoteConn, err = parallelDialer.DialParallel(ctx, N.NetworkTCP, metadata.Destination, metadata.DestinationAddresses)
+		} else {
+			observer.Dialer = this
+			remoteConn, err = N.DialSerial(ctx, &observer, N.NetworkTCP, metadata.Destination, metadata.DestinationAddresses)
+		}
 	} else {
 		remoteConn, err = this.DialContext(ctx, N.NetworkTCP, metadata.Destination)
 	}
@@ -130,6 +172,7 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 		if outbound, isOutbound := this.(adapter.Outbound); isOutbound {
 			dialerString = " using outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
 		}
+		notifyConnectionFailure(ctx, metadata.OutboundChain, err, observer.failed.Load())
 		err = E.Cause(err, "open connection to ", remoteString, dialerString)
 		m.deleteURLTestHistory(metadata.OutboundChain, err)
 		N.CloseOnHandshakeFailure(conn, onClose, err)
@@ -195,12 +238,18 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 		remoteConn         net.Conn
 		destinationAddress netip.Addr
 		err                error
+		observer           dialFailureObserver
 	)
 	if metadata.UDPConnect {
 		if parallelDialer, isParallel := this.(dialer.ParallelNetworkDialer); isParallel {
 			remoteConn, err = parallelDialer.DialParallelNetwork(ctx, N.NetworkUDP, metadata.Destination, metadata.DestinationAddresses, metadata.NetworkStrategy, metadata.FallbackDelay)
 		} else if len(metadata.DestinationAddresses) > 0 {
-			remoteConn, err = N.DialSerial(ctx, this, N.NetworkUDP, metadata.Destination, metadata.DestinationAddresses)
+			if parallelDialer, isParallel := this.(N.ParallelDialer); isParallel {
+				remoteConn, err = parallelDialer.DialParallel(ctx, N.NetworkUDP, metadata.Destination, metadata.DestinationAddresses)
+			} else {
+				observer.Dialer = this
+				remoteConn, err = N.DialSerial(ctx, &observer, N.NetworkUDP, metadata.Destination, metadata.DestinationAddresses)
+			}
 		} else {
 			remoteConn, err = this.DialContext(ctx, N.NetworkUDP, metadata.Destination)
 		}
@@ -215,6 +264,7 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 			if outbound, isOutbound := this.(adapter.Outbound); isOutbound {
 				dialerString = " using outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
 			}
+			notifyConnectionFailure(ctx, metadata.OutboundChain, err, observer.failed.Load())
 			err = E.Cause(err, "open packet connection to ", remoteString, dialerString)
 			m.deleteURLTestHistory(metadata.OutboundChain, err)
 			N.CloseOnHandshakeFailure(conn, onClose, err)
@@ -230,7 +280,8 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 		if parallelDialer, isParallel := this.(dialer.ParallelNetworkDialer); isParallel {
 			remotePacketConn, destinationAddress, err = parallelDialer.ListenSerialNetworkPacket(ctx, metadata.Destination, metadata.DestinationAddresses, metadata.NetworkStrategy)
 		} else if len(metadata.DestinationAddresses) > 0 {
-			remotePacketConn, destinationAddress, err = N.ListenSerial(ctx, this, metadata.Destination, metadata.DestinationAddresses)
+			observer.Dialer = this
+			remotePacketConn, destinationAddress, err = N.ListenSerial(ctx, &observer, metadata.Destination, metadata.DestinationAddresses)
 		} else if packetDialer, withDestination := this.(dialer.PacketDialerWithDestination); withDestination {
 			remotePacketConn, destinationAddress, err = packetDialer.ListenPacketWithDestination(ctx, metadata.Destination)
 		} else {
@@ -241,6 +292,7 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 			if outbound, isOutbound := this.(adapter.Outbound); isOutbound {
 				dialerString = " using outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
 			}
+			notifyConnectionFailure(ctx, metadata.OutboundChain, err, observer.failed.Load())
 			err = E.Cause(err, "listen packet connection", dialerString)
 			m.deleteURLTestHistory(metadata.OutboundChain, err)
 			N.CloseOnHandshakeFailure(conn, onClose, err)
@@ -350,6 +402,8 @@ func (m *ConnectionManager) finishConnectionCopy(ctx context.Context, source net
 	if !direction {
 		if err == nil {
 			m.logger.DebugContext(ctx, "connection upload finished")
+		} else if isSnellRemoteEOF(err) {
+			m.logger.DebugContext(ctx, "connection upload closed: ", err)
 		} else if !E.IsClosedOrCanceled(err) {
 			m.logger.ErrorContext(ctx, "connection upload closed: ", err)
 		} else {
@@ -358,12 +412,26 @@ func (m *ConnectionManager) finishConnectionCopy(ctx context.Context, source net
 	} else {
 		if err == nil {
 			m.logger.DebugContext(ctx, "connection download finished")
+		} else if isSnellRemoteEOF(err) {
+			m.logger.DebugContext(ctx, "connection download closed: ", err)
 		} else if !E.IsClosedOrCanceled(err) {
 			m.logger.ErrorContext(ctx, "connection download closed: ", err)
 		} else {
 			m.logger.TraceContext(ctx, "connection download closed")
 		}
 	}
+}
+
+func isSnellRemoteEOF(err error) bool {
+	// Follow single-error wrappers only. A joined error may contain another
+	// failure that must retain its normal log level.
+	for err != nil {
+		if response, ok := err.(*snell.ServerResponseError); ok {
+			return response.IsRemoteEOF()
+		}
+		err = errors.Unwrap(err)
+	}
+	return false
 }
 
 func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.Conn, destination net.Conn, waitPayload bool, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) (bool, bool) {
