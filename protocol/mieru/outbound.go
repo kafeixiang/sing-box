@@ -2,9 +2,12 @@ package mieru
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
+	"strconv"
+	"strings"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
@@ -22,6 +25,7 @@ import (
 	mierumodel "github.com/enfein/mieru/v3/apis/model"
 	mierutp "github.com/enfein/mieru/v3/apis/trafficpattern"
 	mierupb "github.com/enfein/mieru/v3/pkg/appctl/appctlpb"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -86,8 +90,11 @@ func (o *Outbound) DialContext(ctx context.Context, network string, destination 
 			return nil, err
 		}
 		return &streamer{
-			PacketConn: mierucommon.NewUDPAssociateWrapper(mierucommon.NewPacketOverStreamTunnel(streamConn)),
-			Remote:     destination,
+			PacketConn: mierucommon.NewUDPAssociateWrapper(
+				mierucommon.NewPacketOverStreamTunnel(streamConn),
+				mierucommon.UDPAssociateReadFromFQDN{},
+			),
+			Remote: destination,
 		}, nil
 	default:
 		return nil, os.ErrInvalid
@@ -107,7 +114,10 @@ func (o *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	if err != nil {
 		return nil, err
 	}
-	return mierucommon.NewUDPAssociateWrapper(mierucommon.NewPacketOverStreamTunnel(streamConn)), nil
+	return mierucommon.NewUDPAssociateWrapper(
+		mierucommon.NewPacketOverStreamTunnel(streamConn),
+		mierucommon.UDPAssociateReadFromFQDN{},
+	), nil
 }
 
 func (o *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
@@ -175,13 +185,39 @@ func socksAddrToNetAddrSpec(sa M.Socksaddr, network string) (mierumodel.NetAddrS
 	return nas, nil
 }
 
+func parseTrafficPattern(s string) (*mierupb.TrafficPattern, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil, nil
+	}
+	if strings.HasPrefix(s, "{") {
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(s), &raw); err == nil {
+			if tp, ok := raw["trafficPattern"]; ok {
+				s = string(tp)
+			}
+		}
+		pattern := &mierupb.TrafficPattern{}
+		unmarshalOpts := protojson.UnmarshalOptions{DiscardUnknown: true}
+		if err := unmarshalOpts.Unmarshal([]byte(s), pattern); err != nil {
+			return nil, fmt.Errorf("unmarshal json traffic pattern: %w", err)
+		}
+		return pattern, nil
+	}
+	return mierutp.Decode(s)
+}
+
 func buildMieruClientConfig(options option.MieruOutboundOptions, dialer mieruDialer) (*mieruclient.ClientConfig, error) {
 	if err := validateMieruOptions(options); err != nil {
 		return nil, fmt.Errorf("failed to validate mieru options: %w", err)
 	}
 
+	transport := strings.ToUpper(strings.TrimSpace(options.Transport))
+	if transport == "" {
+		transport = "TCP"
+	}
 	var transportProtocol *mierupb.TransportProtocol
-	switch options.Transport {
+	switch transport {
 	case "TCP":
 		transportProtocol = mierupb.TransportProtocol_TCP.Enum()
 	case "UDP":
@@ -195,10 +231,21 @@ func buildMieruClientConfig(options option.MieruOutboundOptions, dialer mieruDia
 		})
 	}
 	for _, pr := range options.ServerPortRanges {
-		server.PortBindings = append(server.PortBindings, &mierupb.PortBinding{
-			PortRange: proto.String(pr),
-			Protocol:  transportProtocol,
-		})
+		begin, end, err := beginAndEndPortFromPortRange(pr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid server_ports format %q: %w", pr, err)
+		}
+		if begin == end {
+			server.PortBindings = append(server.PortBindings, &mierupb.PortBinding{
+				Port:     proto.Int32(int32(begin)),
+				Protocol: transportProtocol,
+			})
+		} else {
+			server.PortBindings = append(server.PortBindings, &mierupb.PortBinding{
+				PortRange: proto.String(fmt.Sprintf("%d-%d", begin, end)),
+				Protocol:  transportProtocol,
+			})
+		}
 	}
 	if M.IsDomainName(options.Server) {
 		server.DomainName = proto.String(options.Server)
@@ -220,13 +267,22 @@ func buildMieruClientConfig(options option.MieruOutboundOptions, dialer mieruDia
 			BypassDialerDNS: true,
 		},
 	}
-	if multiplexing, ok := mierupb.MultiplexingLevel_value[options.Multiplexing]; ok {
+	if options.MTU > 0 {
+		config.Profile.Mtu = proto.Int32(options.MTU)
+	}
+	if multiplexing, ok := mieruMuxValue(options.Multiplexing); ok {
 		config.Profile.Multiplexing = &mierupb.MultiplexingConfig{
-			Level: mierupb.MultiplexingLevel(multiplexing).Enum(),
+			Level: multiplexing.Enum(),
 		}
 	}
+	if handshakeMode, ok := mieruHandshakeValue(options.HandshakeMode); ok {
+		config.Profile.HandshakeMode = handshakeMode.Enum()
+	}
 	if options.TrafficPattern != "" {
-		trafficPattern, _ := mierutp.Decode(options.TrafficPattern)
+		trafficPattern, err := parseTrafficPattern(options.TrafficPattern)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse traffic pattern: %w", err)
+		}
 		config.Profile.TrafficPattern = trafficPattern
 	}
 	return config, nil
@@ -254,7 +310,8 @@ func validateMieruOptions(options option.MieruOutboundOptions) error {
 			return fmt.Errorf("begin port must be less than or equal to end port")
 		}
 	}
-	if options.Transport != "TCP" && options.Transport != "UDP" {
+	transport := strings.ToUpper(strings.TrimSpace(options.Transport))
+	if transport != "" && transport != "TCP" && transport != "UDP" {
 		return fmt.Errorf("transport must be TCP or UDP")
 	}
 	if options.UserName == "" {
@@ -264,12 +321,17 @@ func validateMieruOptions(options option.MieruOutboundOptions) error {
 		return fmt.Errorf("password is empty")
 	}
 	if options.Multiplexing != "" {
-		if _, ok := mierupb.MultiplexingLevel_value[options.Multiplexing]; !ok {
+		if _, ok := mieruMuxValue(options.Multiplexing); !ok {
 			return fmt.Errorf("invalid multiplexing level: %s", options.Multiplexing)
 		}
 	}
+	if options.HandshakeMode != "" {
+		if _, ok := mieruHandshakeValue(options.HandshakeMode); !ok {
+			return fmt.Errorf("invalid handshake mode: %s", options.HandshakeMode)
+		}
+	}
 	if options.TrafficPattern != "" {
-		trafficPattern, err := mierutp.Decode(options.TrafficPattern)
+		trafficPattern, err := parseTrafficPattern(options.TrafficPattern)
 		if err != nil {
 			return fmt.Errorf("failed to decode traffic pattern %q: %w", options.TrafficPattern, err)
 		}
@@ -280,8 +342,66 @@ func validateMieruOptions(options option.MieruOutboundOptions) error {
 	return nil
 }
 
+func mieruMuxValue(s string) (mierupb.MultiplexingLevel, bool) {
+	if s == "" {
+		return 0, false
+	}
+	if v, ok := mierupb.MultiplexingLevel_value[s]; ok {
+		return mierupb.MultiplexingLevel(v), true
+	}
+	if v, ok := mierupb.MultiplexingLevel_value[strings.ToUpper(s)]; ok {
+		return mierupb.MultiplexingLevel(v), true
+	}
+	switch strings.ToUpper(s) {
+	case "OFF":
+		return mierupb.MultiplexingLevel_MULTIPLEXING_OFF, true
+	case "LOW":
+		return mierupb.MultiplexingLevel_MULTIPLEXING_LOW, true
+	case "MIDDLE", "MEDIUM", "MULTIPLEXING_MEDIUM":
+		return mierupb.MultiplexingLevel_MULTIPLEXING_MIDDLE, true
+	case "HIGH":
+		return mierupb.MultiplexingLevel_MULTIPLEXING_HIGH, true
+	}
+	return 0, false
+}
+
+func mieruHandshakeValue(s string) (mierupb.HandshakeMode, bool) {
+	if s == "" {
+		return 0, false
+	}
+	if v, ok := mierupb.HandshakeMode_value[s]; ok {
+		return mierupb.HandshakeMode(v), true
+	}
+	if v, ok := mierupb.HandshakeMode_value[strings.ToUpper(s)]; ok {
+		return mierupb.HandshakeMode(v), true
+	}
+	switch strings.ToUpper(s) {
+	case "DEFAULT":
+		return mierupb.HandshakeMode_HANDSHAKE_DEFAULT, true
+	case "STANDARD", "1-RTT":
+		return mierupb.HandshakeMode_HANDSHAKE_STANDARD, true
+	case "NO_WAIT", "0-RTT":
+		return mierupb.HandshakeMode_HANDSHAKE_NO_WAIT, true
+	}
+	return 0, false
+}
+
 func beginAndEndPortFromPortRange(portRange string) (int, int, error) {
-	var begin, end int
-	_, err := fmt.Sscanf(portRange, "%d-%d", &begin, &end)
-	return begin, end, err
+	portRange = strings.TrimSpace(portRange)
+	if p, err := strconv.Atoi(portRange); err == nil {
+		return p, p, nil
+	}
+	parts := strings.Split(portRange, "-")
+	if len(parts) != 2 {
+		return 0, 0, fmt.Errorf("invalid port range %q", portRange)
+	}
+	begin, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+	if err != nil {
+		return 0, 0, err
+	}
+	end, err := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if err != nil {
+		return 0, 0, err
+	}
+	return begin, end, nil
 }

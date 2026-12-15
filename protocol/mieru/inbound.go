@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/inbound"
@@ -279,6 +280,10 @@ func buildMieruServerConfig(_ context.Context, options option.MieruInboundOption
 	if options.ListenOptions.ListenPort == 0 {
 		return nil, nil, E.New("listen_port must be set")
 	}
+	var listenIPAddress *string
+	if options.ListenOptions.Listen != nil {
+		listenIPAddress = proto.String(netip.Addr(*options.ListenOptions.Listen).String())
+	}
 	portBindings := []*mierupb.PortBinding{
 		{
 			Port:     proto.Int32(int32(options.ListenOptions.ListenPort)),
@@ -296,15 +301,26 @@ func buildMieruServerConfig(_ context.Context, options option.MieruInboundOption
 		userNames = append(userNames, user.Name)
 	}
 	var trafficPattern *mierupb.TrafficPattern
-	trafficPattern, _ = mierutp.Decode(options.TrafficPattern)
+	if options.TrafficPattern != "" {
+		var err error
+		trafficPattern, err = parseTrafficPattern(options.TrafficPattern)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to parse traffic pattern: %w", err)
+		}
+	}
 	var advancedSettings *mierupb.ServerAdvancedSettings
-	if options.UserHintIsMandatory {
-		advancedSettings = &mierupb.ServerAdvancedSettings{
-			UserHintIsMandatory: proto.Bool(true),
+	if options.UserHintIsMandatory || options.TCPIdleTimeout > 0 {
+		advancedSettings = &mierupb.ServerAdvancedSettings{}
+		if options.UserHintIsMandatory {
+			advancedSettings.UserHintIsMandatory = proto.Bool(true)
+		}
+		if options.TCPIdleTimeout > 0 {
+			advancedSettings.TcpIdleTimeout = proto.String(fmt.Sprintf("%ds", options.TCPIdleTimeout))
 		}
 	}
 	return &mieruserver.ServerConfig{
 		Config: &mierupb.ServerConfig{
+			ListenIPAddress:  listenIPAddress,
 			PortBindings:     portBindings,
 			Users:            users,
 			TrafficPattern:   trafficPattern,
@@ -329,12 +345,20 @@ func validateMieruInboundOptions(options option.MieruInboundOptions) error {
 		}
 	}
 	if options.TrafficPattern != "" {
-		trafficPattern, err := mierutp.Decode(options.TrafficPattern)
+		trafficPattern, err := parseTrafficPattern(options.TrafficPattern)
 		if err != nil {
 			return fmt.Errorf("failed to decode traffic pattern %q: %w", options.TrafficPattern, err)
 		}
 		if err := mierutp.Validate(trafficPattern); err != nil {
 			return fmt.Errorf("invalid traffic pattern %q: %w", options.TrafficPattern, err)
+		}
+	}
+	if options.TCPIdleTimeout != 0 {
+		if options.TCPIdleTimeout < 60 {
+			return E.New("tcp_idle_timeout must be at least 60 seconds")
+		}
+		if _, err := time.ParseDuration(fmt.Sprintf("%ds", options.TCPIdleTimeout)); err != nil {
+			return fmt.Errorf("invalid tcp_idle_timeout %d: %w", options.TCPIdleTimeout, err)
 		}
 	}
 	return nil
