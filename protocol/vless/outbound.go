@@ -68,7 +68,6 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		logger:     logger,
 		dialer:     outboundDialer,
 		serverAddr: options.ServerOptions.Build(),
-		vision:     strings.HasPrefix(options.Flow, "xtls-rprx-vision"),
 	}
 	if options.TLS != nil {
 		outbound.tlsConfig, err = tls.NewClientWithOptions(tls.ClientOptions{
@@ -124,6 +123,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if muxOpts.Enabled {
 		options.Flow = ""
 	}
+	outbound.vision = strings.HasPrefix(options.Flow, "xtls-rprx-vision")
 	outbound.client, err = vless.NewClient(options.UUID, options.Flow, logger)
 	if err != nil {
 		return nil, err
@@ -250,14 +250,13 @@ func (h *vlessDialer) DialContext(ctx context.Context, network string, destinati
 				}
 			}
 		}
+	} else if h.tlsDialer != nil {
+		conn, err = h.tlsDialer.DialTLSContext(ctx, h.serverAddr)
+		if err == nil && h.vision && baseConn == nil {
+			baseConn = conn
+		}
 	} else {
 		conn, err = h.dialer.DialContext(ctx, N.NetworkTCP, h.serverAddr)
-		if err == nil && h.tlsConfig != nil {
-			conn, err = tls.ClientHandshake(ctx, conn, h.tlsConfig)
-			if err == nil && h.vision && baseConn == nil {
-				baseConn = conn
-			}
-		}
 	}
 	if err != nil {
 		return nil, err
@@ -265,11 +264,13 @@ func (h *vlessDialer) DialContext(ctx context.Context, network string, destinati
 
 	// Apply encryption if configured
 	if h.encryption != nil {
-		conn, err = h.encryption.Handshake(conn)
+		var encConn net.Conn
+		encConn, err = h.encryption.Handshake(conn)
 		if err != nil {
 			common.Close(conn)
 			return nil, E.Cause(err, "encryption handshake")
 		}
+		conn = encConn
 	}
 
 	// For Vision: wrap the connection to expose the TLS/encryption connection for vless client
@@ -298,9 +299,11 @@ func (h *vlessDialer) DialContext(ctx context.Context, network string, destinati
 				}
 				conn = newVisionConnWrapper(conn, encConn)
 			} else {
+				common.Close(conn)
 				return nil, E.New("Vision: failed to find encryption layer")
 			}
 		} else {
+			common.Close(conn)
 			return nil, E.New("Vision requires either TLS/Reality or Encryption")
 		}
 	}
@@ -344,23 +347,23 @@ func (h *vlessDialer) ListenPacket(ctx context.Context, destination M.Socksaddr)
 	var err error
 	if h.transport != nil {
 		conn, err = h.transport.DialContext(ctx)
+	} else if h.tlsDialer != nil {
+		conn, err = h.tlsDialer.DialTLSContext(ctx, h.serverAddr)
 	} else {
 		conn, err = h.dialer.DialContext(ctx, N.NetworkTCP, h.serverAddr)
-		if err == nil && h.tlsConfig != nil {
-			conn, err = tls.ClientHandshake(ctx, conn, h.tlsConfig)
-		}
 	}
 	if err != nil {
-		common.Close(conn)
 		return nil, err
 	}
 	// Apply encryption if configured
 	if h.encryption != nil {
-		conn, err = h.encryption.Handshake(conn)
+		var encConn net.Conn
+		encConn, err = h.encryption.Handshake(conn)
 		if err != nil {
 			common.Close(conn)
 			return nil, E.Cause(err, "encryption handshake")
 		}
+		conn = encConn
 	}
 	if h.xudp {
 		return h.client.DialEarlyXUDPPacketConn(conn, destination)
@@ -467,63 +470,83 @@ type clientEncryptionConfig struct {
 	padding string
 }
 
-func parseClientEncryption(raw string) (clientEncryptionConfig, error) {
-	var cfg clientEncryptionConfig
+type parsedEncryptionCommon struct {
+	keys    [][]byte
+	xorMode uint32
+	param   string
+	padding string
+}
+
+func parseEncryptionCommon(raw string, label string, validKeySize func(int) bool) (parsedEncryptionCommon, error) {
+	var parsed parsedEncryptionCommon
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return cfg, E.New("empty encryption string")
+		return parsed, E.New("empty ", label, " string")
 	}
 	parts := strings.Split(raw, ".")
 	if len(parts) < 4 {
-		return cfg, E.New("invalid encryption string: missing components")
+		return parsed, E.New("invalid ", label, " string: missing components")
 	}
 	if parts[0] != "mlkem768x25519plus" {
-		return cfg, E.New("unsupported encryption prefix: ", parts[0])
+		return parsed, E.New("unsupported ", label, " prefix: ", parts[0])
 	}
 	switch parts[1] {
 	case "native":
-		cfg.xorMode = 0
+		parsed.xorMode = 0
 	case "xorpub":
-		cfg.xorMode = 1
+		parsed.xorMode = 1
 	case "random":
-		cfg.xorMode = 2
+		parsed.xorMode = 2
 	default:
-		return cfg, E.New("unknown encryption mode: ", parts[1])
+		return parsed, E.New("unknown ", label, " mode: ", parts[1])
 	}
-	switch parts[2] {
-	case "0rtt":
-		cfg.seconds = 1
-	case "1rtt":
-		cfg.seconds = 0
-	default:
-		return cfg, E.New("unsupported encryption RTT value: ", parts[2])
-	}
+	parsed.param = parts[2]
 	paddingPhase := true
 	var paddingParts []string
 	for _, segment := range parts[3:] {
 		segment = strings.TrimSpace(segment)
 		if segment == "" {
-			return cfg, E.New("invalid empty segment in encryption string")
+			return parsed, E.New("invalid empty segment in ", label, " string")
 		}
 		if paddingPhase && len(segment) < 20 {
 			paddingParts = append(paddingParts, segment)
 			continue
 		}
 		if data, err := base64.RawURLEncoding.DecodeString(segment); err == nil {
-			if len(data) == 32 || len(data) == 1184 {
-				cfg.keys = append(cfg.keys, data)
+			if validKeySize(len(data)) {
+				parsed.keys = append(parsed.keys, data)
 				paddingPhase = false
 				continue
 			}
-			return cfg, E.New("invalid encryption key length: ", len(data))
+			return parsed, E.New("invalid ", label, " key length: ", len(data))
 		}
-		return cfg, E.New("invalid encryption key: ", segment)
+		return parsed, E.New("invalid ", label, " key: ", segment)
 	}
-	if len(cfg.keys) == 0 {
-		return cfg, E.New("no valid encryption keys found in encryption string")
+	if len(parsed.keys) == 0 {
+		return parsed, E.New("no valid ", label, " keys found in ", label, " string")
 	}
 	if len(paddingParts) > 0 {
-		cfg.padding = strings.Join(paddingParts, ".")
+		parsed.padding = strings.Join(paddingParts, ".")
 	}
+	return parsed, nil
+}
+
+func parseClientEncryption(raw string) (clientEncryptionConfig, error) {
+	var cfg clientEncryptionConfig
+	parsed, err := parseEncryptionCommon(raw, "encryption", func(n int) bool { return n == 32 || n == 1184 })
+	if err != nil {
+		return cfg, err
+	}
+	switch parsed.param {
+	case "0rtt":
+		cfg.seconds = 1
+	case "1rtt":
+		cfg.seconds = 0
+	default:
+		return cfg, E.New("unsupported encryption RTT value: ", parsed.param)
+	}
+	cfg.keys = parsed.keys
+	cfg.xorMode = parsed.xorMode
+	cfg.padding = parsed.padding
 	return cfg, nil
 }

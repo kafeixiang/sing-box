@@ -5,7 +5,6 @@ import (
 	"net"
 	"os"
 
-	"encoding/base64"
 	"strconv"
 	"strings"
 
@@ -179,10 +178,6 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 	if canSplice && h.decryption != nil && h.decryption.IsFullRandomXorMode() {
 		canSplice = false
 	}
-	h.newConnectionInternal(ctx, conn, metadata, onClose, canSplice)
-}
-
-func (h *Inbound) newConnectionInternal(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc, canSplice bool) {
 	if h.tlsConfig != nil && h.transport == nil {
 		tlsConn, err := tls.ServerHandshake(ctx, conn, h.tlsConfig)
 		if err != nil {
@@ -280,29 +275,12 @@ type serverDecryptionConfig struct {
 
 func parseServerDecryption(raw string) (serverDecryptionConfig, error) {
 	var cfg serverDecryptionConfig
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return cfg, E.New("empty decryption string")
-	}
-	parts := strings.Split(raw, ".")
-	if len(parts) < 4 {
-		return cfg, E.New("invalid decryption string: missing components")
-	}
-	if parts[0] != "mlkem768x25519plus" {
-		return cfg, E.New("unsupported decryption prefix: ", parts[0])
-	}
-	switch parts[1] {
-	case "native":
-		cfg.xorMode = 0
-	case "xorpub":
-		cfg.xorMode = 1
-	case "random":
-		cfg.xorMode = 2
-	default:
-		return cfg, E.New("unknown decryption mode: ", parts[1])
+	parsed, err := parseEncryptionCommon(raw, "decryption", func(n int) bool { return n == 32 || n == 64 })
+	if err != nil {
+		return cfg, err
 	}
 
-	secondsToken := strings.TrimSpace(parts[2])
+	secondsToken := strings.TrimSpace(parsed.param)
 	if secondsToken == "" {
 		return cfg, E.New("invalid decryption seconds segment")
 	}
@@ -323,33 +301,8 @@ func parseServerDecryption(raw string) (serverDecryptionConfig, error) {
 		}
 		cfg.secondsTo = secondsTo
 	}
-
-	paddingPhase := true
-	var paddingParts []string
-	for _, segment := range parts[3:] {
-		segment = strings.TrimSpace(segment)
-		if segment == "" {
-			return cfg, E.New("invalid empty segment in decryption string")
-		}
-		if paddingPhase && len(segment) < 20 {
-			paddingParts = append(paddingParts, segment)
-			continue
-		}
-		if data, err := base64.RawURLEncoding.DecodeString(segment); err == nil {
-			if len(data) == 32 || len(data) == 64 {
-				cfg.keys = append(cfg.keys, data)
-				paddingPhase = false
-				continue
-			}
-			return cfg, E.New("invalid decryption key length: ", len(data))
-		}
-		return cfg, E.New("invalid decryption key: ", segment)
-	}
-	if len(cfg.keys) == 0 {
-		return cfg, E.New("no valid decryption keys found in decryption string")
-	}
-	if len(paddingParts) > 0 {
-		cfg.padding = strings.Join(paddingParts, ".")
-	}
+	cfg.keys = parsed.keys
+	cfg.xorMode = parsed.xorMode
+	cfg.padding = parsed.padding
 	return cfg, nil
 }

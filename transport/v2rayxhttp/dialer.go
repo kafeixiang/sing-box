@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -121,7 +120,7 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
 	}
 	reqCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	req, _ := http.NewRequestWithContext(reqCtx, method, url, body)
-	FillStreamRequest(req, sessionId, "", c.options)
+	FillStreamRequest(req, sessionId, c.options)
 	wrc = &WaitReadCloser{Wait: make(chan struct{}), Cancel: cancel}
 	go func() {
 		resp, errDo := c.client.Do(req)
@@ -210,25 +209,6 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
 				uploadConn = h1UploadConn
 			} else {
 				h1UploadConn = uploadConn.(*H1Conn)
-				if h1UploadConn.UnreadedResponsesCount > 0 {
-					resp, err := http.ReadResponse(h1UploadConn.RespBufReader, req)
-					if err != nil {
-						c.Close()
-						return fmt.Errorf("error while reading response: %s", err.Error())
-					}
-					_, copyErr := io.Copy(io.Discard, resp.Body)
-					closeErr := resp.Body.Close()
-					if resp.StatusCode != 200 {
-						c.Close()
-						return fmt.Errorf("got non-200 error response code: %d", resp.StatusCode)
-					}
-					if copyErr != nil {
-						return copyErr
-					}
-					if closeErr != nil {
-						return closeErr
-					}
-				}
 			}
 			_, err := h1UploadConn.Write(requestBuff.Bytes())
 			if err == nil {

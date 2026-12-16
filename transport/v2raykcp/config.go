@@ -12,13 +12,11 @@ type Config struct {
 	TTI              uint32
 	UplinkCapacity   uint32
 	DownlinkCapacity uint32
-	Congestion       bool
 	ReadBufferSize   uint32
 	WriteBufferSize  uint32
 	HeaderType       string
 	Seed             string
 	CwndMultiplier   uint32
-	MaxSendingWindow uint32
 }
 
 // NewConfig creates a new Config from options
@@ -28,13 +26,11 @@ func NewConfig(options option.V2RayKCPOptions) *Config {
 		TTI:              options.GetTTI(),
 		UplinkCapacity:   options.GetUplinkCapacity(),
 		DownlinkCapacity: options.GetDownlinkCapacity(),
-		Congestion:       options.Congestion,
 		ReadBufferSize:   options.GetReadBufferSize(),
 		WriteBufferSize:  options.GetWriteBufferSize(),
 		HeaderType:       options.GetHeaderType(),
 		Seed:             options.Seed,
 		CwndMultiplier:   options.GetCwndMultiplier(),
-		MaxSendingWindow: options.GetMaxSendingWindow(),
 	}
 }
 
@@ -87,11 +83,11 @@ func (c *Config) GetReadBufferSize() uint32 {
 }
 
 // GetSecurity returns the security settings.
-func (c *Config) GetSecurity() (cipher.AEAD, error) {
+func (c *Config) GetSecurity() cipher.AEAD {
 	if c.Seed != "" {
-		return NewAEADAESGCMBasedOnSeed(c.Seed), nil
+		return NewAEADAESGCMBasedOnSeed(c.Seed)
 	}
-	return NewSimpleAuthenticator(), nil
+	return NewSimpleAuthenticator()
 }
 
 // GetHeaderType returns the header type
@@ -136,11 +132,4 @@ func (c *Config) GetCwndMultiplier() uint32 {
 		return 20
 	}
 	return c.CwndMultiplier
-}
-
-func (c *Config) GetMaxSendingWindow() uint32 {
-	if c == nil || c.MaxSendingWindow == 0 {
-		return c.GetSendingInFlightSize()
-	}
-	return c.MaxSendingWindow
 }

@@ -1,7 +1,6 @@
 package xhttp
 
 import (
-	"bufio"
 	"io"
 	"net"
 	"net/http"
@@ -32,17 +31,17 @@ func (c *splitConn) Close() error {
 		c.onClose()
 	}
 
-	err := c.writer.Close()
-	err2 := c.reader.Close()
+	var err, err2 error
+	if c.writer != nil {
+		err = c.writer.Close()
+	}
+	if c.reader != nil {
+		err2 = c.reader.Close()
+	}
 	if err != nil {
 		return err
 	}
-
-	if err2 != nil {
-		return err2
-	}
-
-	return nil
+	return err2
 }
 
 func (c *splitConn) LocalAddr() net.Addr {
@@ -69,15 +68,12 @@ func (c *splitConn) SetWriteDeadline(t time.Time) error {
 }
 
 type H1Conn struct {
-	UnreadedResponsesCount int
-	RespBufReader          *bufio.Reader
 	net.Conn
 }
 
 func NewH1Conn(conn net.Conn) *H1Conn {
 	return &H1Conn{
-		RespBufReader: bufio.NewReader(conn),
-		Conn:          conn,
+		Conn: conn,
 	}
 }
 

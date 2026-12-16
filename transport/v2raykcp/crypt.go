@@ -64,12 +64,12 @@ func (a *SimpleAuthenticator) Open(dst, nonce, cipherText, extra []byte) ([]byte
 	fnvHash := fnv.New32a()
 	fnvHash.Write(dst[4:])
 	if binary.BigEndian.Uint32(dst[:4]) != fnvHash.Sum32() {
-		return nil, newError("invalid auth")
+		return nil, errInvalidAuth
 	}
 
 	length := binary.BigEndian.Uint16(dst[4:6])
 	if len(dst)-6 != int(length) {
-		return nil, newError("invalid auth")
+		return nil, errInvalidAuth
 	}
 
 	return dst[6:], nil

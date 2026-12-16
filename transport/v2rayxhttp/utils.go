@@ -8,7 +8,6 @@ import (
 	"net/http"
 
 	"github.com/sagernet/sing-box/common/xray/buf"
-	"github.com/sagernet/sing-box/common/xray/utils"
 	"github.com/sagernet/sing-box/common/xray/uuid"
 	"github.com/sagernet/sing-box/option"
 )
@@ -44,10 +43,8 @@ func GenerateSessionID(options *option.V2RayXHTTPBaseOptions) string {
 	return newUUID.String()
 }
 
-func FillStreamRequest(request *http.Request, sessionId string, seqStr string, options *option.V2RayXHTTPBaseOptions) {
-	request.Header = options.GetRequestHeader()
-	length := int(options.GetNormalizedXPaddingBytes().Rand())
-	config := XPaddingConfig{Length: length}
+func applyRequestXPadding(request *http.Request, options *option.V2RayXHTTPBaseOptions) {
+	config := XPaddingConfig{Length: int(options.GetNormalizedXPaddingBytes().Rand())}
 	if options.XPaddingObfsMode {
 		config.Placement = XPaddingPlacement{
 			Placement: options.XPaddingPlacement,
@@ -65,13 +62,18 @@ func FillStreamRequest(request *http.Request, sessionId string, seqStr string, o
 		}
 	}
 	ApplyXPaddingToRequest(request, config)
+}
+
+func FillStreamRequest(request *http.Request, sessionId string, options *option.V2RayXHTTPBaseOptions) {
+	request.Header = options.GetRequestHeader()
+	applyRequestXPadding(request, options)
 	ApplyMetaToRequest(options, request, sessionId, "")
 	if request.Body != nil && !options.NoGRPCHeader { // stream-up/one
 		request.Header.Set("Content-Type", "application/grpc")
 	}
 }
 
-func FillPacketRequest(request *http.Request, sessionId string, seqStr string, payload buf.MultiBuffer, options *option.V2RayXHTTPBaseOptions) error {
+func FillPacketRequest(request *http.Request, sessionId string, seqStr string, payload buf.MultiBuffer, options *option.V2RayXHTTPBaseOptions) {
 	dataPlacement := options.GetNormalizedUplinkDataPlacement()
 	if dataPlacement == option.PlacementBody || dataPlacement == option.PlacementAuto {
 		request.Header = options.GetRequestHeader()
@@ -91,27 +93,8 @@ func FillPacketRequest(request *http.Request, sessionId string, seqStr string, p
 			}
 		}
 	}
-	length := int(options.GetNormalizedXPaddingBytes().Rand())
-	config := XPaddingConfig{Length: length}
-	if options.XPaddingObfsMode {
-		config.Placement = XPaddingPlacement{
-			Placement: options.XPaddingPlacement,
-			Key:       options.XPaddingKey,
-			Header:    options.XPaddingHeader,
-			RawURL:    request.URL.String(),
-		}
-		config.Method = PaddingMethod(options.XPaddingMethod)
-	} else {
-		config.Placement = XPaddingPlacement{
-			Placement: option.PlacementQueryInHeader,
-			Key:       "x_padding",
-			Header:    "Referer",
-			RawURL:    request.URL.String(),
-		}
-	}
-	ApplyXPaddingToRequest(request, config)
+	applyRequestXPadding(request, options)
 	ApplyMetaToRequest(options, request, sessionId, seqStr)
-	return nil
 }
 
 func WriteResponseHeader(writer http.ResponseWriter, requestMethod string, requestHeader http.Header, options *option.V2RayXHTTPOptions) {
@@ -144,17 +127,8 @@ func WriteResponseHeader(writer http.ResponseWriter, requestMethod string, reque
 	}
 }
 
-func GetRequestHeader(options *option.V2RayXHTTPBaseOptions) http.Header {
-	header := http.Header{}
-	for k, v := range options.Headers {
-		header.Add(k, v)
-	}
-	utils.TryDefaultHeadersWith(header, "fetch")
-	return header
-}
-
 func GetRequestHeaderWithPayload(payload []byte, options *option.V2RayXHTTPBaseOptions) http.Header {
-	header := GetRequestHeader(options)
+	header := options.GetRequestHeader()
 	key := options.UplinkDataKey
 	encodedData := base64.RawURLEncoding.EncodeToString(payload)
 	for i := 0; len(encodedData) > 0; i++ {

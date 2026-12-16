@@ -39,7 +39,6 @@ import (
 )
 
 type Client struct {
-	ctx             context.Context
 	options         *option.V2RayXHTTPOptions
 	dest            M.Socksaddr
 	downloadDest    *M.Socksaddr
@@ -81,7 +80,7 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 	options.Mode = mode
 	// force h2 by default for standard TLS; skipped for reality, where the
 	// uTLS fingerprint's default ALPN (h2, http/1.1) must be preserved
-	if tlsConfig != nil && !isRealityConfig(tlsConfig) && len(tlsConfig.NextProtos()) == 0 {
+	if tlsConfig != nil && !isReality && len(tlsConfig.NextProtos()) == 0 {
 		tlsConfig.SetNextProtos([]string{"h2"})
 	}
 	if _, err := congestion.NewCongestionControl(options.CongestionController, options.CWND, nil); err != nil {
@@ -134,10 +133,8 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 		downloadDest = &dest2
 		var tlsConfig2 tls.Config
 		if options2.TLS != nil {
-			var cl log.ContextLogger
-			if l := service.FromContext[log.ContextLogger](ctx); l != nil {
-				cl = l
-			} else {
+			cl := clientLogger
+			if cl == nil {
 				cl = logger.NOP()
 			}
 			tlsConfig2, err = tls.NewClient(ctx, cl, options2.Server, common.PtrValueOrDefault(options2.TLS))
@@ -168,7 +165,6 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 		}
 	}
 	return &Client{
-		ctx:             ctx,
 		options:         &options,
 		dest:            dest,
 		downloadDest:    downloadDest,
@@ -218,9 +214,13 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 	var closed atomic.Int32
 	uploadBaseCtx := context.WithoutCancel(ctx)
 	uploadCtx, cancelUpload := context.WithCancel(uploadBaseCtx)
-	reader, writer := io.Pipe()
+	var pipeReader *io.PipeReader
+	var pipeWriter *io.PipeWriter
+	if mode == "stream-one" || mode == "stream-up" {
+		pipeReader, pipeWriter = io.Pipe()
+	}
 	conn := splitConn{
-		writer: writer,
+		writer: pipeWriter,
 		onClose: func() {
 			if closed.Add(1) > 1 {
 				return
@@ -234,16 +234,23 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 			}
 		},
 	}
+	success := false
+	defer func() {
+		if !success {
+			_ = conn.Close()
+		}
+	}()
 	var err error
 	if mode == "stream-one" {
 		requestURL.Path = options.GetNormalizedPath()
 		if xmuxClient != nil {
 			xmuxClient.LeftRequests.Add(-1)
 		}
-		conn.reader, conn.remoteAddr, conn.localAddr, err = httpClient.OpenStream(ctx, requestURL.String(), sessionId, reader, false)
+		conn.reader, conn.remoteAddr, conn.localAddr, err = httpClient.OpenStream(ctx, requestURL.String(), sessionId, pipeReader, false)
 		if err != nil {
 			return nil, err
 		}
+		success = true
 		return &conn, nil
 	} else {
 		if xmuxClient2 != nil {
@@ -258,10 +265,11 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 		if xmuxClient != nil {
 			xmuxClient.LeftRequests.Add(-1)
 		}
-		_, _, _, err = httpClient.OpenStream(ctx, requestURL.String(), sessionId, reader, true)
+		_, _, _, err = httpClient.OpenStream(ctx, requestURL.String(), sessionId, pipeReader, true)
 		if err != nil {
 			return nil, err
 		}
+		success = true
 		return &conn, nil
 	}
 	scMaxEachPostBytes := options.GetNormalizedScMaxEachPostBytes()
@@ -269,8 +277,7 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 	maxUploadSize := scMaxEachPostBytes.Rand()
 	uploadPipeReader, uploadPipeWriter := pipe.New(pipe.WithSizeLimit(max(0, maxUploadSize-buf.Size)))
 	conn.writer = uploadWriter{
-		uploadPipeWriter,
-		maxUploadSize,
+		Writer: uploadPipeWriter,
 	}
 	go func() {
 		defer uploadPipeReader.Interrupt()
@@ -343,6 +350,7 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 			}
 		}
 	}()
+	success = true
 	return &conn, nil
 }
 
@@ -390,12 +398,8 @@ func getBaseRequestURL(options *option.V2RayXHTTPBaseOptions, dest M.Socksaddr, 
 	if requestURL.Host == "" {
 		requestURL.Host = dest.AddrString()
 	}
-	requestURL.Path = options.Path
 	if err := sHTTP.URLSetPath(&requestURL, options.Path); err != nil {
 		return requestURL, E.New(err, "parse path")
-	}
-	if !strings.HasPrefix(requestURL.Path, "/") {
-		requestURL.Path = "/" + requestURL.Path
 	}
 	requestURL.Path = options.GetNormalizedPath()
 	requestURL.RawQuery = options.GetNormalizedQuery()
@@ -436,10 +440,12 @@ func createHTTPClient(ctx context.Context, dest M.Socksaddr, dialer N.Dialer, op
 		}
 		needTLS := tlsConfig != nil && httpVersion != "3"
 		if needTLS {
-			conn, err = tls.ClientHandshake(ctxInner, conn, tlsConfig)
+			tlsConn, err := tls.ClientHandshake(ctxInner, conn, tlsConfig)
 			if err != nil {
+				common.Close(conn)
 				return nil, err
 			}
+			conn = tlsConn
 		}
 		return conn, nil
 	}

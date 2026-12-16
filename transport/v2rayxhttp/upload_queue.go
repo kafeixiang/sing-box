@@ -70,6 +70,7 @@ func (h *uploadQueue) Close() error {
 		return nil
 	}
 	h.closed = true
+	reader := h.reader
 	close(h.done)
 	h.mtx.Unlock()
 
@@ -80,8 +81,8 @@ func (h *uploadQueue) Close() error {
 				p.Reader.Close()
 			}
 		default:
-			if h.reader != nil {
-				return h.reader.Close()
+			if reader != nil {
+				return reader.Close()
 			}
 			return nil
 		}

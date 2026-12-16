@@ -16,7 +16,7 @@ func DialContext(ctx context.Context, box *box.Box, tracker adapter.ConnectionTr
 	if err != nil {
 		return nil, err
 	}
-	if ss, ok := tracker.(*SbStatsService); ok {
+	if ss, ok := tracker.(*SbStatsService); ok && ss != nil {
 		conn = ss.RoutedConnectionInternal("", defOutboundTag, "", conn, false)
 	}
 	return conn, nil

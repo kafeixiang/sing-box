@@ -4,14 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/cipher"
-	"crypto/rand"
 	"net"
 	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/tls"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
@@ -30,7 +28,7 @@ type Server struct {
 	listener  *net.UDPConn
 	sessions  sync.Map // map[ConnectionID]*Connection
 	security  cipher.AEAD
-	headerSize int
+	reader    kcpPacketReader
 }
 
 type ConnectionID struct {
@@ -47,19 +45,19 @@ func NewServer(
 	handler adapter.V2RayServerTransportHandler,
 ) (adapter.V2RayServerTransport, error) {
 	config := NewConfig(options)
-	security, err := config.GetSecurity()
-	if err != nil {
-		return nil, E.Cause(err, "get security")
-	}
+	security := config.GetSecurity()
 
 	return &Server{
-		ctx:        ctx,
-		logger:     logger,
-		config:     config,
-		tlsConfig:  tlsConfig,
-		handler:    handler,
-		security:   security,
-		headerSize: HeaderSize(config.GetHeaderType()),
+		ctx:       ctx,
+		logger:    logger,
+		config:    config,
+		tlsConfig: tlsConfig,
+		handler:   handler,
+		security:  security,
+		reader: kcpPacketReader{
+			security:   security,
+			headerSize: HeaderSize(config.GetHeaderType()),
+		},
 	}, nil
 }
 
@@ -96,12 +94,7 @@ func (s *Server) ServePacket(listener net.PacketConn) error {
 }
 
 func (s *Server) handlePacket(data []byte, remoteAddr net.Addr) {
-	reader := &kcpPacketReader{
-		security:   s.security,
-		headerSize: s.headerSize,
-	}
-
-	segments := reader.Read(data)
+	segments := s.reader.Read(data)
 	if len(segments) == 0 {
 		return
 	}
@@ -143,24 +136,30 @@ func (s *Server) handlePacket(data []byte, remoteAddr net.Addr) {
 			Conversation: conv,
 		}
 
-		kcpConn := NewConnection(meta, writer, writer, s.config)
-		s.sessions.Store(connID, kcpConn)
-
-		var netConn net.Conn = kcpConn
-		if s.tlsConfig != nil {
-			tlsConn, err := tls.ServerHandshake(s.ctx, kcpConn, s.tlsConfig)
-			if err != nil {
-				kcpConn.Close()
-				s.sessions.Delete(connID)
-				return
-			}
-			netConn = tlsConn
+		newConn := NewConnection(meta, writer, writer, s.config)
+		actual, loaded := s.sessions.LoadOrStore(connID, newConn)
+		if loaded {
+			newConn.Close()
+			actual.(*Connection).Input(segments)
+			return
 		}
 
-		source := M.SocksaddrFromNet(remoteAddr)
-		go s.handler.NewConnectionEx(s.ctx, netConn, source, M.Socksaddr{}, nil)
+		newConn.Input(segments)
 
-		kcpConn.Input(segments)
+		source := M.SocksaddrFromNet(remoteAddr)
+		go func() {
+			var netConn net.Conn = newConn
+			if s.tlsConfig != nil {
+				tlsConn, err := tls.ServerHandshake(s.ctx, newConn, s.tlsConfig)
+				if err != nil {
+					newConn.Close()
+					s.sessions.Delete(connID)
+					return
+				}
+				netConn = tlsConn
+			}
+			s.handler.NewConnectionEx(s.ctx, netConn, source, M.Socksaddr{}, nil)
+		}()
 	} else {
 		conn := value.(*Connection)
 		conn.Input(segments)
@@ -189,35 +188,14 @@ type serverPacketWriter struct {
 }
 
 func (w *serverPacketWriter) Overhead() int {
-	overhead := 0
-	if w.header != nil {
-		overhead += w.header.Size()
-	}
-	if w.security != nil {
-		overhead += w.security.Overhead()
-	}
-	return overhead
+	return packetOverhead(w.header, w.security)
 }
 
 func (w *serverPacketWriter) Write(b []byte) (int, error) {
 	buffer := buf.New()
 	defer buffer.Release()
 
-	if w.header != nil {
-		headerBytes := buffer.Extend(w.header.Size())
-		w.header.Serialize(headerBytes)
-	}
-
-	if w.security != nil {
-		nonceSize := w.security.NonceSize()
-		nonce := buffer.Extend(nonceSize)
-		common.Must1(rand.Read(nonce))
-
-		encrypted := w.security.Seal(nil, nonce, b, nil)
-		buffer.Write(encrypted)
-	} else {
-		buffer.Write(b)
-	}
+	encodeKCPPacket(buffer, w.header, w.security, b)
 
 	_, err := w.conn.WriteTo(buffer.Bytes(), w.remoteAddr)
 	return len(b), err

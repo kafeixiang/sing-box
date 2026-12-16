@@ -20,7 +20,6 @@ import (
 
 	EN "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/transport/shadowsocks/core"
-	"github.com/metacubex/mihomo/transport/shadowsocks/shadowaead"
 	"github.com/metacubex/mihomo/transport/shadowsocks/shadowstream"
 	"github.com/metacubex/mihomo/transport/socks5"
 	"github.com/metacubex/mihomo/transport/ssr/obfs"
@@ -113,15 +112,12 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 		}
 		conn = h.cipher.StreamConn(h.obfs.StreamConn(conn))
 		var writeIv []byte
-		switch c := conn.(type) {
-		case *shadowstream.Conn:
+		if c, ok := conn.(*shadowstream.Conn); ok {
 			writeIv, err = c.ObtainWriteIV()
 			if err != nil {
 				conn.Close()
 				return nil, err
 			}
-		case *shadowaead.Conn:
-			return nil, fmt.Errorf("invalid connection type")
 		}
 		conn = h.protocol.StreamConn(conn, writeIv)
 		err = M.SocksaddrSerializer.WriteAddrPort(conn, destination)
