@@ -38,17 +38,14 @@ func (km *Kmutex[T]) Unlock(key T) {
 func (km *Kmutex[T]) Lock(key T) {
 	km.l.Lock()
 	defer km.l.Unlock()
-	for {
-		kl, ok := km.s[key]
-		if !ok {
-			km.s[key] = &klock{
-				cond: sync.NewCond(km.l),
-				ref:  1,
-			}
-			return
+	kl, ok := km.s[key]
+	if !ok {
+		km.s[key] = &klock{
+			cond: sync.NewCond(km.l),
+			ref:  1,
 		}
-		kl.ref++
-		kl.cond.Wait()
 		return
 	}
+	kl.ref++
+	kl.cond.Wait()
 }

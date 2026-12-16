@@ -5,7 +5,6 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/option"
@@ -16,7 +15,6 @@ import (
 )
 
 type SbStatsService struct {
-	createdAt time.Time
 	inbounds  map[string]bool
 	outbounds map[string]bool
 	users     map[string]bool
@@ -41,7 +39,6 @@ func NewSbStatsService(options option.V2RayStatsServiceOptions) *SbStatsService 
 		users[user] = true
 	}
 	return &SbStatsService{
-		createdAt: time.Now(),
 		inbounds:  inbounds,
 		outbounds: outbounds,
 		users:     users,
@@ -49,70 +46,50 @@ func NewSbStatsService(options option.V2RayStatsServiceOptions) *SbStatsService 
 	}
 }
 
+func (s *SbStatsService) collectCounters(inbound, outbound, user string) (readCounter, writeCounter []*atomic.Int64) {
+	countInbound := inbound != "" && s.inbounds[inbound]
+	countOutbound := outbound != "" && s.outbounds[outbound]
+	countUser := user != "" && s.users[user]
+	if !countInbound && !countOutbound && !countUser {
+		return nil, nil
+	}
+	s.access.Lock()
+	defer s.access.Unlock()
+	if countInbound {
+		readCounter = append(readCounter, s.loadOrCreateCounter("inbound>>>"+inbound+">>>traffic>>>uplink"))
+		writeCounter = append(writeCounter, s.loadOrCreateCounter("inbound>>>"+inbound+">>>traffic>>>downlink"))
+	}
+	if countOutbound {
+		readCounter = append(readCounter, s.loadOrCreateCounter("outbound>>>"+outbound+">>>traffic>>>uplink"))
+		writeCounter = append(writeCounter, s.loadOrCreateCounter("outbound>>>"+outbound+">>>traffic>>>downlink"))
+	}
+	if countUser {
+		readCounter = append(readCounter, s.loadOrCreateCounter("user>>>"+user+">>>traffic>>>uplink"))
+		writeCounter = append(writeCounter, s.loadOrCreateCounter("user>>>"+user+">>>traffic>>>downlink"))
+	}
+	return readCounter, writeCounter
+}
+
 func (s *SbStatsService) RoutedConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) net.Conn {
-	inbound := metadata.Inbound
-	user := metadata.User
-	outbound := matchOutbound.Tag()
-	return s.RoutedConnectionInternal(inbound, outbound, user, conn, true)
+	return s.RoutedConnectionInternal(metadata.Inbound, matchOutbound.Tag(), metadata.User, conn, true)
 }
 
 func (s *SbStatsService) RoutedConnectionInternal(inbound string, outbound string, user string, conn net.Conn, directIn bool) net.Conn {
-	var readCounter []*atomic.Int64
-	var writeCounter []*atomic.Int64
-	countInbound := inbound != "" && s.inbounds[inbound]
-	countOutbound := outbound != "" && s.outbounds[outbound]
-	countUser := user != "" && s.users[user]
-	if !countInbound && !countOutbound && !countUser {
+	readCounter, writeCounter := s.collectCounters(inbound, outbound, user)
+	if len(readCounter) == 0 && len(writeCounter) == 0 {
 		return conn
 	}
-	s.access.Lock()
-	if countInbound {
-		readCounter = append(readCounter, s.loadOrCreateCounter("inbound>>>"+inbound+">>>traffic>>>uplink"))
-		writeCounter = append(writeCounter, s.loadOrCreateCounter("inbound>>>"+inbound+">>>traffic>>>downlink"))
-	}
-	if countOutbound {
-		readCounter = append(readCounter, s.loadOrCreateCounter("outbound>>>"+outbound+">>>traffic>>>uplink"))
-		writeCounter = append(writeCounter, s.loadOrCreateCounter("outbound>>>"+outbound+">>>traffic>>>downlink"))
-	}
-	if countUser {
-		readCounter = append(readCounter, s.loadOrCreateCounter("user>>>"+user+">>>traffic>>>uplink"))
-		writeCounter = append(writeCounter, s.loadOrCreateCounter("user>>>"+user+">>>traffic>>>downlink"))
-	}
-	s.access.Unlock()
 	if directIn {
-		conn = bufio.NewInt64CounterConn(conn, readCounter, writeCounter)
-	} else {
-		conn = bufio.NewInt64CounterConn(conn, writeCounter, readCounter)
+		return bufio.NewInt64CounterConn(conn, readCounter, writeCounter)
 	}
-	return conn
+	return bufio.NewInt64CounterConn(conn, writeCounter, readCounter)
 }
 
 func (s *SbStatsService) RoutedPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) N.PacketConn {
-	inbound := metadata.Inbound
-	user := metadata.User
-	outbound := matchOutbound.Tag()
-	var readCounter []*atomic.Int64
-	var writeCounter []*atomic.Int64
-	countInbound := inbound != "" && s.inbounds[inbound]
-	countOutbound := outbound != "" && s.outbounds[outbound]
-	countUser := user != "" && s.users[user]
-	if !countInbound && !countOutbound && !countUser {
+	readCounter, writeCounter := s.collectCounters(metadata.Inbound, matchOutbound.Tag(), metadata.User)
+	if len(readCounter) == 0 && len(writeCounter) == 0 {
 		return conn
 	}
-	s.access.Lock()
-	if countInbound {
-		readCounter = append(readCounter, s.loadOrCreateCounter("inbound>>>"+inbound+">>>traffic>>>uplink"))
-		writeCounter = append(writeCounter, s.loadOrCreateCounter("inbound>>>"+inbound+">>>traffic>>>downlink"))
-	}
-	if countOutbound {
-		readCounter = append(readCounter, s.loadOrCreateCounter("outbound>>>"+outbound+">>>traffic>>>uplink"))
-		writeCounter = append(writeCounter, s.loadOrCreateCounter("outbound>>>"+outbound+">>>traffic>>>downlink"))
-	}
-	if countUser {
-		readCounter = append(readCounter, s.loadOrCreateCounter("user>>>"+user+">>>traffic>>>uplink"))
-		writeCounter = append(writeCounter, s.loadOrCreateCounter("user>>>"+user+">>>traffic>>>downlink"))
-	}
-	s.access.Unlock()
 	return bufio.NewInt64CounterPacketConn(conn, readCounter, nil, writeCounter, nil)
 }
 
@@ -136,11 +113,6 @@ func (s *SbStatsService) GetStats(ctx context.Context, name string, reset bool) 
 	return value, nil
 }
 
-// QueryStats
-
-// GetSysStats
-
-//nolint:staticcheck
 func (s *SbStatsService) loadOrCreateCounter(name string) *atomic.Int64 {
 	counter, loaded := s.counters[name]
 	if loaded {

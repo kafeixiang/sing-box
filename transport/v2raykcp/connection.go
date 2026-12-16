@@ -42,8 +42,7 @@ func (s State) Is(states ...State) bool {
 }
 
 func nowMillisec() int64 {
-	now := time.Now()
-	return now.Unix()*1000 + int64(now.Nanosecond()/1000000)
+	return time.Now().UnixMilli()
 }
 
 // RoundTripInfo stores round trip time information
@@ -112,13 +111,6 @@ func (info *RoundTripInfo) Timeout() uint32 {
 		return 100
 	}
 	return info.rto
-}
-
-func (info *RoundTripInfo) SmoothedTime() uint32 {
-	info.mu.RLock()
-	defer info.mu.RUnlock()
-
-	return info.srtt
 }
 
 // ConnMetadata stores connection metadata
@@ -208,19 +200,12 @@ func (c *Connection) SetState(state State) {
 	atomic.StoreUint32(&c.stateBeginTime, current)
 
 	switch state {
-	case StateReadyToClose:
-		c.receivingWorker.CloseRead()
 	case StatePeerClosed:
 		c.sendingWorker.CloseWrite()
-	case StateTerminating:
-		c.receivingWorker.CloseRead()
-		c.sendingWorker.CloseWrite()
-		c.pingUpdater.SetInterval(time.Second)
-	case StatePeerTerminating:
+	case StateTerminating, StatePeerTerminating:
 		c.sendingWorker.CloseWrite()
 		c.pingUpdater.SetInterval(time.Second)
 	case StateTerminated:
-		c.receivingWorker.CloseRead()
 		c.sendingWorker.CloseWrite()
 		c.pingUpdater.SetInterval(time.Second)
 		c.dataUpdater.WakeUp()
@@ -321,10 +306,10 @@ func (c *Connection) Input(segments []Segment) {
 	}
 }
 
-func (c *Connection) waitForDataInput() error {
+func waitForSignal(ch <-chan struct{}, deadline time.Time) error {
 	for i := 0; i < 16; i++ {
 		select {
-		case <-c.dataInput:
+		case <-ch:
 			return nil
 		default:
 			runtime.Gosched()
@@ -332,22 +317,28 @@ func (c *Connection) waitForDataInput() error {
 	}
 
 	duration := time.Second * 16
-	if !c.rd.IsZero() {
-		duration = time.Until(c.rd)
+	if !deadline.IsZero() {
+		duration = time.Until(deadline)
 		if duration < 0 {
 			return ErrIOTimeout
 		}
 	}
 
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
 	select {
-	case <-c.dataInput:
+	case <-ch:
 		return nil
-	case <-time.After(duration):
-		if !c.rd.IsZero() && c.rd.Before(time.Now()) {
+	case <-timer.C:
+		if !deadline.IsZero() && deadline.Before(time.Now()) {
 			return ErrIOTimeout
 		}
 		return nil
 	}
+}
+
+func (c *Connection) waitForDataInput() error {
+	return waitForSignal(c.dataInput, c.rd)
 }
 
 func (c *Connection) Read(b []byte) (int, error) {
@@ -377,32 +368,7 @@ func (c *Connection) Read(b []byte) (int, error) {
 }
 
 func (c *Connection) waitForDataOutput() error {
-	for i := 0; i < 16; i++ {
-		select {
-		case <-c.dataOutput:
-			return nil
-		default:
-			runtime.Gosched()
-		}
-	}
-
-	duration := time.Second * 16
-	if !c.wd.IsZero() {
-		duration = time.Until(c.wd)
-		if duration < 0 {
-			return ErrIOTimeout
-		}
-	}
-
-	select {
-	case <-c.dataOutput:
-		return nil
-	case <-time.After(duration):
-		if !c.wd.IsZero() && c.wd.Before(time.Now()) {
-			return ErrIOTimeout
-		}
-		return nil
-	}
+	return waitForSignal(c.dataOutput, c.wd)
 }
 
 func (c *Connection) Write(b []byte) (int, error) {

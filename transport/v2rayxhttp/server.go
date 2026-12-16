@@ -41,7 +41,6 @@ import (
 var _ adapter.V2RayServerTransport = (*Server)(nil)
 
 type Server struct {
-	ctx         context.Context
 	logger      logger.ContextLogger
 	tlsConfig   tls.ServerConfig
 	quicConfig  *quic.Config
@@ -63,7 +62,6 @@ func NewServer(ctx context.Context, logger logger.ContextLogger, options option.
 	}
 	options.Mode = mode
 	server := &Server{
-		ctx:       ctx,
 		logger:    logger,
 		tlsConfig: tlsConfig,
 		handler:   handler,

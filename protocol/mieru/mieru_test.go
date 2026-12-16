@@ -1,7 +1,6 @@
 package mieru
 
 import (
-	"context"
 	"encoding/json"
 	"net"
 	"testing"
@@ -86,7 +85,7 @@ func TestBuildMieruServerConfigAdvancedSettings(t *testing.T) {
 			opts.UserHintIsMandatory = tc.userHintIsMandatory
 			opts.TCPIdleTimeout = tc.tcpIdleTimeout
 
-			cfg, _, err := buildMieruServerConfig(context.Background(), opts)
+			cfg, err := buildMieruServerConfig(opts)
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("expected error, got nil")
@@ -142,7 +141,7 @@ func TestMieruInboundOptionsJSON(t *testing.T) {
 		t.Fatalf("TCPIdleTimeout = %d, want 1800", opts.TCPIdleTimeout)
 	}
 
-	cfg, _, err := buildMieruServerConfig(context.Background(), opts)
+	cfg, err := buildMieruServerConfig(opts)
 	if err != nil {
 		t.Fatalf("buildMieruServerConfig failed: %v", err)
 	}

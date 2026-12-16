@@ -10,12 +10,9 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
-func NewCongestionControl(name string, cwnd int, timeFunc func() time.Time) (func(conn *quic.Conn) qcongestion.CongestionControl, error) {
+func NewCongestionControl(name string, _ int, timeFunc func() time.Time) (func(conn *quic.Conn) qcongestion.CongestionControl, error) {
 	if timeFunc == nil {
 		timeFunc = time.Now
-	}
-	if cwnd == 0 {
-		cwnd = 32
 	}
 	switch name {
 	case "", "bbr":

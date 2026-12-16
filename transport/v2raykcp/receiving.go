@@ -151,6 +151,10 @@ func (w *ReceivingWorker) Release() {
 	w.Lock()
 	ReleaseMulti(w.leftOver)
 	w.leftOver = nil
+	for id, seg := range w.window.cache {
+		seg.Release()
+		delete(w.window.cache, id)
+	}
 	w.Unlock()
 }
 
@@ -168,6 +172,7 @@ func (w *ReceivingWorker) ProcessSegment(seg *DataSegment) {
 	number := seg.Number
 	idx := number - w.nextNumber
 	if idx >= w.windowSize {
+		seg.Release()
 		return
 	}
 	w.acklist.Clear(seg.SendingNext)
@@ -244,9 +249,6 @@ func (w *ReceivingWorker) Write(seg Segment) error {
 		ackSeg.Option = SegmentOptionClose
 	}
 	return w.conn.output.Write(ackSeg)
-}
-
-func (*ReceivingWorker) CloseRead() {
 }
 
 func (w *ReceivingWorker) UpdateNecessary() bool {

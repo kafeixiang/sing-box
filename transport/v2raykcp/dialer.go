@@ -59,11 +59,7 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 	binary.Read(rand.Reader, binary.BigEndian, &convID)
 
 	// Create KCP connection
-	kcpConn, err := c.createConnection(ctx, packetConn, c.serverAddr.UDPAddr(), convID)
-	if err != nil {
-		udpConn.Close()
-		return nil, E.Cause(err, "create KCP connection")
-	}
+	kcpConn := c.createConnection(packetConn, c.serverAddr.UDPAddr(), convID)
 
 	// Wrap with TLS if configured
 	if c.tlsConfig != nil {
@@ -82,11 +78,8 @@ func (c *Client) Close() error {
 	return nil
 }
 
-func (c *Client) createConnection(ctx context.Context, conn N.PacketConn, remoteAddr *net.UDPAddr, convID uint16) (*Connection, error) {
-	security, err := c.config.GetSecurity()
-	if err != nil {
-		return nil, E.Cause(err, "get security")
-	}
+func (c *Client) createConnection(conn N.PacketConn, remoteAddr *net.UDPAddr, convID uint16) *Connection {
+	security := c.config.GetSecurity()
 
 	// Create packet header
 	header := c.config.GetPacketHeader()
@@ -115,10 +108,10 @@ func (c *Client) createConnection(ctx context.Context, conn N.PacketConn, remote
 	// Create KCP connection
 	kcpConn := NewConnection(meta, writer, conn, c.config)
 
-	// Start reading goroutine
-	go c.readLoop(ctx, conn, reader, kcpConn)
+	// Start reading goroutine bound to transport lifecycle, not dial ctx
+	go c.readLoop(c.ctx, conn, reader, kcpConn)
 
-	return kcpConn, nil
+	return kcpConn
 }
 
 func (c *Client) readLoop(ctx context.Context, conn N.PacketConn, reader *kcpPacketReader, kcpConn *Connection) {
@@ -152,36 +145,40 @@ type kcpPacketWriter struct {
 	security   cipher.AEAD
 }
 
-func (w *kcpPacketWriter) Overhead() int {
+func packetOverhead(header PacketHeader, security cipher.AEAD) int {
 	overhead := 0
-	if w.header != nil {
-		overhead += w.header.Size()
+	if header != nil {
+		overhead += header.Size()
 	}
-	if w.security != nil {
-		overhead += w.security.Overhead()
+	if security != nil {
+		overhead += security.Overhead()
 	}
 	return overhead
+}
+
+func encodeKCPPacket(packet *buf.Buffer, header PacketHeader, security cipher.AEAD, b []byte) {
+	if header != nil {
+		headerBytes := packet.Extend(header.Size())
+		header.Serialize(headerBytes)
+	}
+	if security != nil {
+		nonce := packet.Extend(security.NonceSize())
+		common.Must1(rand.Read(nonce))
+		packet.Write(security.Seal(nil, nonce, b, nil))
+	} else {
+		packet.Write(b)
+	}
+}
+
+func (w *kcpPacketWriter) Overhead() int {
+	return packetOverhead(w.header, w.security)
 }
 
 func (w *kcpPacketWriter) Write(b []byte) (int, error) {
 	packet := buf.New()
 	defer packet.Release()
 
-	if w.header != nil {
-		headerBytes := packet.Extend(w.header.Size())
-		w.header.Serialize(headerBytes)
-	}
-
-	if w.security != nil {
-		nonceSize := w.security.NonceSize()
-		nonce := packet.Extend(nonceSize)
-		common.Must1(rand.Read(nonce))
-
-		encrypted := w.security.Seal(nil, nonce, b, nil)
-		packet.Write(encrypted)
-	} else {
-		packet.Write(b)
-	}
+	encodeKCPPacket(packet, w.header, w.security, b)
 
 	destAddr := M.SocksaddrFromNet(w.remoteAddr)
 	err := w.conn.WritePacket(packet, destAddr)

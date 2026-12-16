@@ -15,16 +15,9 @@ import (
 // too large write up into multiple.
 type uploadWriter struct {
 	*pipe.Writer
-	maxLen int32
 }
 
 func (w uploadWriter) Write(b []byte) (int, error) {
-	/*
-		capacity := int(w.maxLen - w.Len())
-		if capacity > 0 && capacity < len(b) {
-			b = b[:capacity]
-		}
-	*/
 	buffer := buf.MultiBufferContainer{}
 	common.Must2(buffer.Write(b))
 
