@@ -106,7 +106,7 @@ func testXHTTPMode(t *testing.T, mode string) {
 						RuleAction: option.RuleAction{
 							Action: C.RuleActionTypeRoute,
 							RouteOptions: option.RouteActionOptions{
-								Outbound: "vless-out",
+								Outbound: option.OutboundReference{Tag: "vless-out"},
 							},
 						},
 					},
@@ -210,7 +210,7 @@ func testVLESSEncryption(t *testing.T, xorMode, rtt, serverSecs string) {
 						RuleAction: option.RuleAction{
 							Action: C.RuleActionTypeRoute,
 							RouteOptions: option.RouteActionOptions{
-								Outbound: "vless-out",
+								Outbound: option.OutboundReference{Tag: "vless-out"},
 							},
 						},
 					},
@@ -315,7 +315,7 @@ func testMKCPVMess(t *testing.T, headerType, seed string, congestion bool) {
 						RuleAction: option.RuleAction{
 							Action: C.RuleActionTypeRoute,
 							RouteOptions: option.RouteActionOptions{
-								Outbound: "vmess-out",
+								Outbound: option.OutboundReference{Tag: "vmess-out"},
 							},
 						},
 					},
@@ -399,7 +399,7 @@ func testMieru(t *testing.T, transportProto string) {
 						RuleAction: option.RuleAction{
 							Action: C.RuleActionTypeRoute,
 							RouteOptions: option.RouteActionOptions{
-								Outbound: "mieru-out",
+								Outbound: option.OutboundReference{Tag: "mieru-out"},
 							},
 						},
 					},
@@ -489,7 +489,7 @@ func TestShadowsocksR_Outbound(t *testing.T) {
 						RuleAction: option.RuleAction{
 							Action: C.RuleActionTypeRoute,
 							RouteOptions: option.RouteActionOptions{
-								Outbound: "ssr-out",
+								Outbound: option.OutboundReference{Tag: "ssr-out"},
 							},
 						},
 					},

@@ -252,7 +252,8 @@ func (c *Connection) Input(segments []Segment) {
 
 	for _, s := range segments {
 		if s.Conversation() != c.meta.Conversation {
-			break
+			s.Release()
+			continue
 		}
 
 		switch seg := s.(type) {

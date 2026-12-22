@@ -1,7 +1,6 @@
 package v2raykcp
 
 import (
-	"bytes"
 	"context"
 	"crypto/cipher"
 	"net"
@@ -88,8 +87,7 @@ func (s *Server) ServePacket(listener net.PacketConn) error {
 			return err
 		}
 
-		packet := bytes.Clone(buffer[:n])
-		go s.handlePacket(packet, remoteAddr)
+		s.handlePacket(buffer[:n], remoteAddr)
 	}
 }
 
@@ -99,12 +97,19 @@ func (s *Server) handlePacket(data []byte, remoteAddr net.Addr) {
 		return
 	}
 
+	releaseSegments := func() {
+		for _, seg := range segments {
+			seg.Release()
+		}
+	}
+
 	firstSeg := segments[0]
 	conv := firstSeg.Conversation()
 	cmd := firstSeg.Command()
 
 	udpAddr, ok := remoteAddr.(*net.UDPAddr)
 	if !ok {
+		releaseSegments()
 		return
 	}
 
@@ -117,6 +122,7 @@ func (s *Server) handlePacket(data []byte, remoteAddr net.Addr) {
 	value, exists := s.sessions.Load(connID)
 	if !exists {
 		if cmd == CommandTerminate {
+			releaseSegments()
 			return
 		}
 
@@ -137,12 +143,8 @@ func (s *Server) handlePacket(data []byte, remoteAddr net.Addr) {
 		}
 
 		newConn := NewConnection(meta, writer, writer, s.config)
-		actual, loaded := s.sessions.LoadOrStore(connID, newConn)
-		if loaded {
-			newConn.Close()
-			actual.(*Connection).Input(segments)
-			return
-		}
+		writer.kcpConn = newConn
+		s.sessions.Store(connID, newConn)
 
 		newConn.Input(segments)
 
@@ -153,7 +155,7 @@ func (s *Server) handlePacket(data []byte, remoteAddr net.Addr) {
 				tlsConn, err := tls.ServerHandshake(s.ctx, newConn, s.tlsConfig)
 				if err != nil {
 					newConn.Close()
-					s.sessions.Delete(connID)
+					s.sessions.CompareAndDelete(connID, newConn)
 					return
 				}
 				netConn = tlsConn
@@ -183,6 +185,7 @@ type serverPacketWriter struct {
 	remoteAddr *net.UDPAddr
 	server     *Server
 	connID     ConnectionID
+	kcpConn    *Connection
 	header     PacketHeader
 	security   cipher.AEAD
 }
@@ -202,6 +205,6 @@ func (w *serverPacketWriter) Write(b []byte) (int, error) {
 }
 
 func (w *serverPacketWriter) Close() error {
-	w.server.sessions.Delete(w.connID)
+	w.server.sessions.CompareAndDelete(w.connID, w.kcpConn)
 	return nil
 }

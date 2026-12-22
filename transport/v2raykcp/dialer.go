@@ -151,7 +151,7 @@ func packetOverhead(header PacketHeader, security cipher.AEAD) int {
 		overhead += header.Size()
 	}
 	if security != nil {
-		overhead += security.Overhead()
+		overhead += security.NonceSize() + security.Overhead()
 	}
 	return overhead
 }
@@ -176,7 +176,6 @@ func (w *kcpPacketWriter) Overhead() int {
 
 func (w *kcpPacketWriter) Write(b []byte) (int, error) {
 	packet := buf.New()
-	defer packet.Release()
 
 	encodeKCPPacket(packet, w.header, w.security, b)
 
